@@ -5205,6 +5205,68 @@ for db in "$CTX_DB" "$MS"; do
   python3 "$M" same-rows "$db" "$T/mig/d21.json" || fail "migrate: every version-21 table has the rows it had"
 done
 
+# Antigravity hooks: camelCase input (hookEventName, conversationId, toolCall, cwd/workspacePaths)
+# and Antigravity JSON output (injectSteps for SessionStart/PostInvocation, decision/reason for PreToolUse,
+# {} for PostToolUse/Stop and quiet SessionStart).
+mkdir -p "$T/agy/proj" "$T/agy/elsewhere"
+export CTX_DB="$T/agy/ctx.sqlite"
+"$CTX" init >/dev/null
+(cd "$T/agy/proj" && "$CTX" remember "antigravity test rule for proj" >/dev/null)
+# rules offer from an unrelated cwd (like ~/.gemini/config) resolves project via payload cwd
+(cd "$T/agy/elsewhere" && printf '{"hookEventName":"SessionStart","conversationId":"agy-s1","cwd":"%s","workspacePaths":["%s"]}' "$T/agy/proj" "$T/agy/proj" | "$CTX" rules offer) > "$T/agy/rules.json"
+python3 - "$T/agy/rules.json" <<'EOF' || fail "agy rules offer: $(cat "$T/agy/rules.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert "hookSpecificOutput" not in d, d
+msg = d["injectSteps"][0]["systemMessage"]["systemMessage"]
+assert "antigravity test rule for proj" in msg, msg
+EOF
+# ticket offer with no tickets returns {} for Antigravity, and offers via injectSteps when a ticket exists
+(cd "$T/agy/elsewhere" && printf '{"hookEventName":"SessionStart","conversationId":"agy-s1","cwd":"%s"}' "$T/agy/proj" | "$CTX" ticket offer) > "$T/agy/tkt-empty.json"
+[ "$(cat "$T/agy/tkt-empty.json")" = "{}" ] || fail "agy empty ticket offer should print {}: $(cat "$T/agy/tkt-empty.json")"
+(cd "$T/agy/proj" && "$CTX" ticket new "Fix agy hook test" >/dev/null)
+(cd "$T/agy/elsewhere" && printf '{"hookEventName":"SessionStart","conversationId":"agy-s1","cwd":"%s"}' "$T/agy/proj" | "$CTX" ticket offer) > "$T/agy/tkt.json"
+python3 - "$T/agy/tkt.json" <<'EOF' || fail "agy ticket offer: $(cat "$T/agy/tkt.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+msg = d["injectSteps"][0]["systemMessage"]["systemMessage"]
+assert "Fix agy hook test" in msg, msg
+EOF
+# ctx guard denies secret reads via read_file/view_file/run_command with Antigravity decision/reason
+printf '{"hookEventName":"PreToolUse","conversationId":"agy-s1","toolCall":{"name":"read_file","args":{"Path":"%s/.env"}}}' "$T/agy/proj" | "$CTX" guard > "$T/agy/guard1.json"
+python3 - "$T/agy/guard1.json" <<'EOF' || fail "agy guard read_file: $(cat "$T/agy/guard1.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("decision") == "deny" and ".env" in d.get("reason", ""), d
+EOF
+printf '{"hookEventName":"PreToolUse","conversationId":"agy-s1","toolCall":{"name":"run_command","args":{"CommandLine":"cat .env"}}}' | "$CTX" guard > "$T/agy/guard2.json"
+python3 - "$T/agy/guard2.json" <<'EOF' || fail "agy guard run_command: $(cat "$T/agy/guard2.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("decision") == "deny" and ".env" in d.get("reason", ""), d
+EOF
+# non-secret tool call passes through silently
+[ -z "$(printf '{"hookEventName":"PreToolUse","conversationId":"agy-s1","toolCall":{"name":"run_command","args":{"CommandLine":"echo ok"}}}' | "$CTX" guard)" ] || fail "agy guard pass-through must be empty"
+# ctx gate denies first search in an archived project once, then lets the second through
+cat > "$T/agy/s.jsonl" <<EOF
+{"type":"user","uuid":"au1","timestamp":"2026-11-30T10:00:00Z","sessionId":"agys","cwd":"$T/agy/proj","message":{"role":"user","content":"earlier question"}}
+{"type":"assistant","uuid":"aa1","timestamp":"2026-11-30T10:00:05Z","sessionId":"agys","cwd":"$T/agy/proj","message":{"role":"assistant","content":"earlier answer"}}
+EOF
+"$CTX" archive "$T/agy/s.jsonl" >/dev/null
+printf '{"hookEventName":"PreToolUse","conversationId":"agy-gate1","cwd":"%s","toolCall":{"name":"grep_search","args":{"SearchPath":"%s","Query":"foo"}}}' "$T/agy/proj" "$T/agy/proj" | "$CTX" gate > "$T/agy/gate1.json"
+python3 - "$T/agy/gate1.json" <<'EOF' || fail "agy gate deny: $(cat "$T/agy/gate1.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("decision") == "deny" and "ctx search" in d.get("reason", ""), d
+EOF
+[ -z "$(printf '{"hookEventName":"PreToolUse","conversationId":"agy-gate1","cwd":"%s","toolCall":{"name":"grep_search","args":{"SearchPath":"%s","Query":"foo"}}}' "$T/agy/proj" "$T/agy/proj" | "$CTX" gate)" ] || fail "agy gate must allow second search"
+# ctx hook post on Antigravity PostToolUse returns {}
+printf '{"hookEventName":"PostToolUse","conversationId":"agy-s1","cwd":"%s","toolCall":{"name":"run_command","args":{"CommandLine":"echo ok"}}}' "$T/agy/proj" | "$CTX" hook post > "$T/agy/post.json"
+[ "$(cat "$T/agy/post.json")" = "{}" ] || fail "agy hook post should print {}: $(cat "$T/agy/post.json")"
+# ctx hook on Antigravity SessionStart/Stop prints {} and exits 0 without hanging
+printf '{"hookEventName":"Stop","conversationId":"agy-s1","cwd":"%s","transcriptPath":"%s/transcript_full.jsonl"}' "$T/agy/proj" "$T/agy" | "$CTX" hook > "$T/agy/stop.json"
+[ "$(cat "$T/agy/stop.json")" = "{}" ] || fail "agy hook stop should print {}: $(cat "$T/agy/stop.json")"
+
 # The skill eval harness works end to end with a stand-in for the model.
 PYTHONDONTWRITEBYTECODE=1 python3 "$(dirname "$0")/../eval/test_eval.py" "$CTX" || fail "eval harness"
 
