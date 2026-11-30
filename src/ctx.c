@@ -2054,6 +2054,47 @@ static void call_note(const char *harness, const char *session) {
   for (char *c = call_session; *c; c++) if ((unsigned char)*c <= ' ') *c = '_';
 }
 
+/* Antigravity hooks send camelCase fields (hookEventName, conversationId, toolCall) and expect
+ * Antigravity JSON (injectSteps for SessionStart/PostInvocation, decision/reason for PreToolUse). */
+#define SQL_IS_AGY \
+  "(json_extract(?1,'$.hookEventName') IS NOT NULL OR json_extract(?1,'$.conversationId') IS NOT NULL OR json_extract(?1,'$.toolCall') IS NOT NULL)"
+
+static int hook_say_context(sqlite3 *db, const char *event, const char *text, size_t len, const char *outcome, int agy) {
+  sqlite3_stmt *j = NULL;
+  int ok = 0;
+  if (agy) {
+    if (sqlite3_prepare_v2(db, "SELECT json_object('injectSteps', json_array(json_object('systemMessage', json_object('systemMessage', ?1))))",
+                           -1, &j, NULL) == SQLITE_OK) {
+      sqlite3_bind_text(j, 1, text, (int)len, SQLITE_STATIC);
+      if (sqlite3_step(j) == SQLITE_ROW) ok = call_say((const char *)sqlite3_column_text(j, 0), outcome);
+      sqlite3_finalize(j);
+    }
+  } else {
+    if (sqlite3_prepare_v2(db, "SELECT json_object('hookSpecificOutput', json_object('hookEventName', ?1, 'additionalContext', ?2))",
+                           -1, &j, NULL) == SQLITE_OK) {
+      sqlite3_bind_text(j, 1, event, -1, SQLITE_STATIC);
+      sqlite3_bind_text(j, 2, text, (int)len, SQLITE_STATIC);
+      if (sqlite3_step(j) == SQLITE_ROW) ok = call_say((const char *)sqlite3_column_text(j, 0), outcome);
+      sqlite3_finalize(j);
+    }
+  }
+  return ok;
+}
+
+static int hook_say_deny(sqlite3 *db, const char *reason, int agy) {
+  sqlite3_stmt *j = NULL;
+  int ok = 0;
+  const char *sql = agy
+      ? "SELECT json_object('decision', 'deny', 'reason', ?1)"
+      : "SELECT json_object('hookSpecificOutput', json_object('hookEventName', 'PreToolUse', 'permissionDecision', 'deny', 'permissionDecisionReason', ?1))";
+  if (sqlite3_prepare_v2(db, sql, -1, &j, NULL) == SQLITE_OK) {
+    sqlite3_bind_text(j, 1, reason, -1, SQLITE_STATIC);
+    if (sqlite3_step(j) == SQLITE_ROW) ok = call_say((const char *)sqlite3_column_text(j, 0), "denied");
+    sqlite3_finalize(j);
+  }
+  return ok;
+}
+
 static void call_line(char kind, long ms) {
   char *path = sidecar(".calls"), line[320];
   struct stat st;
@@ -3665,11 +3706,14 @@ static int cmd_hook(void) {
 
   sqlite3 *mem = db_open(":memory:");
   sqlite3_stmt *q = db_prepare(mem,
-      "SELECT json_extract(?1,'$.transcript_path'), json_extract(?1,'$.hook_event_name'),"
-      " coalesce(json_extract(?1,'$.harness'), ''), coalesce(json_extract(?1,'$.session_id'), '') WHERE json_valid(?1)");
+      "SELECT coalesce(json_extract(?1,'$.transcript_path'), json_extract(?1,'$.transcriptPath')),"
+      " coalesce(json_extract(?1,'$.hook_event_name'), json_extract(?1,'$.hookEventName')),"
+      " coalesce(nullif(json_extract(?1,'$.harness'), ''), CASE WHEN " SQL_IS_AGY " THEN 'antigravity' ELSE '' END),"
+      " coalesce(json_extract(?1,'$.session_id'), json_extract(?1,'$.conversationId'), ''),"
+      " " SQL_IS_AGY " WHERE json_valid(?1)");
   sqlite3_bind_text(q, 1, in.p, (int)in.n, SQLITE_STATIC);
   char *path = NULL;
-  int scan = 0, pic = 0;
+  int scan = 0, pic = 0, agy = 0;
   if (sqlite3_step(q) == SQLITE_ROW) {
     const char *ev = (const char *)sqlite3_column_text(q, 1);
     /* the scan is rate-limited to hourly, so it may ride on any turn: a session can run
@@ -3678,12 +3722,30 @@ static int cmd_hook(void) {
     /* pic's transcript_path names its database, which is no transcript: its rows are read
      * directly, and they are committed before pic runs the hook */
     pic = !strcmp((const char *)sqlite3_column_text(q, 2), "pic");
+    agy = sqlite3_column_int(q, 4);
     call_note((const char *)sqlite3_column_text(q, 2), (const char *)sqlite3_column_text(q, 3));
-    if (!pic && sqlite3_column_text(q, 0)) path = dup_text(sqlite3_column_text(q, 0));
+    if (!pic && !agy && sqlite3_column_text(q, 0)) path = dup_text(sqlite3_column_text(q, 0));
   }
   sqlite3_finalize(q);
   sqlite3_close(mem);
   free(in.p);
+  if (agy) {
+    call_say("{}", scan ? "archived" : "quiet"); /* Antigravity expects JSON on stdout before the detached child runs */
+    if (!scan) return 0;
+    pid_t pid = fork();
+    if (pid != 0) return 0;
+    setsid();
+    alarm(DRAIN_DEADLINE_SECS);
+    int null = open("/dev/null", O_RDWR);
+    if (null >= 0) {
+      dup2(null, 0);
+      dup2(null, 1);
+      dup2(null, 2);
+    }
+    drain(1);
+    telemetry_roll_hourly();
+    _exit(0);
+  }
   if (pic) {
     call_outcome = "archived";
     pid_t pid = fork(); /* return to pic at once; the reading continues detached */
@@ -4959,6 +5021,8 @@ static void audit_tickets(sqlite3 *db) {
 
 static void hook_note_activity(sqlite3 *db, const char *session);
 static void hook_input(char *source, size_t scap, char *session, size_t ncap);
+static char hook_cwd[4096];
+static int hook_is_agy;
 
 /* Handoffs: a note one session leaves for the next session that starts in the same project. One
  * file per project beside the archive (<db>.handoff/<project in hex>), first line "project\tsession
@@ -5086,7 +5150,7 @@ static int ticket_offer(void) {
   int ok = sqlite3_prepare_v2(db, "SELECT count(*) FROM pragma_table_info('fslrepo_me_ticket') WHERE name = 'assignee'", -1, &chk, NULL) == SQLITE_OK &&
            sqlite3_step(chk) == SQLITE_ROW && sqlite3_column_int(chk, 0) > 0;
   sqlite3_finalize(chk);
-  char *project = current_project(db);
+  char *project = *hook_cwd ? project_for(db, hook_cwd) : current_project(db);
   buf all = {0}; /* a handoff, the other tickets, then the docs tickets, as one hook output */
   char *handoff = handoff_take(project);
   if (handoff) {
@@ -5148,14 +5212,8 @@ static int ticket_offer(void) {
               count, count == 1 ? "" : "s");
     }
   }
-  if (all.n) {
-    sqlite3_stmt *j = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT json_object('hookSpecificOutput', json_object('hookEventName', 'SessionStart', 'additionalContext', ?1))", -1, &j, NULL) == SQLITE_OK) {
-      sqlite3_bind_text(j, 1, all.p, (int)all.n, SQLITE_STATIC);
-      if (sqlite3_step(j) == SQLITE_ROW) call_say((const char *)sqlite3_column_text(j, 0), "offered");
-      sqlite3_finalize(j);
-    }
-  }
+  if (all.n) hook_say_context(db, "SessionStart", all.p, all.n, "offered", hook_is_agy);
+  else if (hook_is_agy) call_say("{}", "quiet");
   free(all.p);
   free(project);
   hook_note_activity(db, session); /* a session-start hook says its session is alive */
@@ -8290,15 +8348,21 @@ static int noted_mark(const char *session, int by_gate) {
   return 1;
 }
 
-/* A hook's tool_name in one spelling: Claude Code says Bash, Glob and MultiEdit, pic says bash,
- * find and edit. Lower case, with Glob as find and MultiEdit as edit, so each hook compares
+/* A hook's tool name in one spelling across Claude Code, pic and Antigravity:
+ * lower case, collapsed to bash/read/write/edit/grep/find so each hook compares
  * against one name whichever harness ran it. */
 static void tool_canon(const char *name, char *out, size_t cap) {
   size_t k = 0;
   for (; name && name[k] && k + 1 < cap; k++) out[k] = (char)tolower((unsigned char)name[k]);
   out[k] = 0;
-  if (!strcmp(out, "glob")) snprintf(out, cap, "find");
-  else if (!strcmp(out, "multiedit")) snprintf(out, cap, "edit");
+  if (!strcmp(out, "glob") || !strcmp(out, "find_by_name")) snprintf(out, cap, "find");
+  else if (!strcmp(out, "grep_search")) snprintf(out, cap, "grep");
+  else if (!strcmp(out, "run_command")) snprintf(out, cap, "bash");
+  else if (!strcmp(out, "read_file") || !strcmp(out, "view_file")) snprintf(out, cap, "read");
+  else if (!strcmp(out, "write_file") || !strcmp(out, "write_to_file")) snprintf(out, cap, "write");
+  else if (!strcmp(out, "multiedit") || !strcmp(out, "edit_file") ||
+           !strcmp(out, "replace_file_content") || !strcmp(out, "multi_replace_file_content"))
+    snprintf(out, cap, "edit");
 }
 
 /* Whether a shell command starts a search: grep, rg, find and the like at the start of the
@@ -8533,9 +8597,13 @@ static int cmd_gate(void) {
   sqlite3_busy_timeout(db, 200);
   sqlite3_stmt *q = NULL;
   char tool[64] = "", session[128] = "", *cwd = NULL, *cmd = NULL;
-  if (sqlite3_prepare_v2(db, "SELECT coalesce(json_extract(?1, '$.tool_name'), ''), coalesce(json_extract(?1, '$.session_id'), ''),"
-                             " json_extract(?1, '$.cwd'), json_extract(?1, '$.tool_input.command'), coalesce(json_extract(?1, '$.harness'), '')"
-                             " WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
+  int agy = 0;
+  if (sqlite3_prepare_v2(db, "SELECT coalesce(json_extract(?1, '$.tool_name'), json_extract(?1, '$.toolCall.name'), ''),"
+                             " coalesce(json_extract(?1, '$.session_id'), json_extract(?1, '$.conversationId'), ''),"
+                             " coalesce(nullif(json_extract(?1, '$.cwd'), ''), nullif(json_extract(?1, '$.workspacePaths[0]'), '')),"
+                             " coalesce(json_extract(?1, '$.tool_input.command'), json_extract(?1, '$.toolCall.args.CommandLine')),"
+                             " coalesce(nullif(json_extract(?1, '$.harness'), ''), CASE WHEN " SQL_IS_AGY " THEN 'antigravity' ELSE '' END),"
+                             " " SQL_IS_AGY " WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
     sqlite3_bind_text(q, 1, in.p, (int)in.n, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW) {
       tool_canon((const char *)sqlite3_column_text(q, 0), tool, sizeof tool);
@@ -8543,6 +8611,7 @@ static int cmd_gate(void) {
       call_note((const char *)sqlite3_column_text(q, 4), session);
       if (sqlite3_column_text(q, 2)) cwd = dup_text(sqlite3_column_text(q, 2));
       if (sqlite3_column_text(q, 3)) cmd = dup_text(sqlite3_column_text(q, 3));
+      agy = sqlite3_column_int(q, 5);
     }
     sqlite3_finalize(q);
   }
@@ -8559,17 +8628,17 @@ static int cmd_gate(void) {
       if (sqlite3_step(q) == SQLITE_ROW) sessions = sqlite3_column_int(q, 0);
       sqlite3_finalize(q);
     }
-    if (sessions && noted_mark(session, 1) && /* marked first: whatever happens next, it is not turned back twice */
-        sqlite3_prepare_v2(db, "SELECT json_object('hookSpecificOutput', json_object('hookEventName', 'PreToolUse', 'permissionDecision', 'deny',"
-                               " 'permissionDecisionReason', 'Before this search: past sessions of ' || ?1 || ' are archived (' || ?2 || ' session days),"
-                               " tool output included. If you are looking for why something was decided, what was tried, what the user said or what"
-                               " happened earlier, search them first: `ctx search WORDS` with two or three exact names or error words, then"
-                               " `ctx turn ID 2 5` to read around a hit. If you are looking for code, run this search again; it will go through."
-                               " This notice appears once.'))", -1, &q, NULL) == SQLITE_OK) {
-      sqlite3_bind_text(q, 1, project, -1, SQLITE_STATIC);
-      sqlite3_bind_int(q, 2, sessions);
-      if (sqlite3_step(q) == SQLITE_ROW) call_say((const char *)sqlite3_column_text(q, 0), "denied");
-      sqlite3_finalize(q);
+    if (sessions && noted_mark(session, 1)) { /* marked first: whatever happens next, it is not turned back twice */
+      buf reason = {0};
+      buf_fmt(&reason,
+              "Before this search: past sessions of %s are archived (%d session days),"
+              " tool output included. If you are looking for why something was decided, what was tried, what the user said or what"
+              " happened earlier, search them first: `ctx search WORDS` with two or three exact names or error words, then"
+              " `ctx turn ID 2 5` to read around a hit. If you are looking for code, run this search again; it will go through."
+              " This notice appears once.",
+              project, sessions);
+      if (reason.p) hook_say_deny(db, reason.p, agy);
+      free(reason.p);
     }
     free(project);
   }
@@ -8769,9 +8838,15 @@ static int cmd_guard(void) {
   if (sqlite3_open(":memory:", &db) != SQLITE_OK) { free(in); return 0; }
   sqlite3_stmt *q = NULL;
   char tool[64] = "", *path = NULL, *cmd = NULL;
-  if (sqlite3_prepare_v2(db, "SELECT coalesce(json_extract(?1, '$.tool_name'), ''), coalesce(json_extract(?1, '$.tool_input.file_path'),"
-                             " json_extract(?1, '$.tool_input.path')), json_extract(?1, '$.tool_input.command'),"
-                             " coalesce(json_extract(?1, '$.harness'), ''), coalesce(json_extract(?1, '$.session_id'), '') WHERE json_valid(?1)",
+  int agy = 0;
+  if (sqlite3_prepare_v2(db, "SELECT coalesce(json_extract(?1, '$.tool_name'), json_extract(?1, '$.toolCall.name'), ''),"
+                             " coalesce(json_extract(?1, '$.tool_input.file_path'), json_extract(?1, '$.tool_input.path'),"
+                             "          json_extract(?1, '$.toolCall.args.Path'), json_extract(?1, '$.toolCall.args.AbsolutePath'),"
+                             "          json_extract(?1, '$.toolCall.args.TargetFile'), json_extract(?1, '$.toolCall.args.SearchPath')),"
+                             " coalesce(json_extract(?1, '$.tool_input.command'), json_extract(?1, '$.toolCall.args.CommandLine')),"
+                             " coalesce(nullif(json_extract(?1, '$.harness'), ''), CASE WHEN " SQL_IS_AGY " THEN 'antigravity' ELSE '' END),"
+                             " coalesce(json_extract(?1, '$.session_id'), json_extract(?1, '$.conversationId'), ''),"
+                             " " SQL_IS_AGY " WHERE json_valid(?1)",
                          -1, &q, NULL) == SQLITE_OK) {
     sqlite3_bind_text(q, 1, in, (int)len, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW) {
@@ -8779,6 +8854,7 @@ static int cmd_guard(void) {
       if (sqlite3_column_text(q, 1)) path = dup_text(sqlite3_column_text(q, 1));
       if (sqlite3_column_text(q, 2)) cmd = dup_text(sqlite3_column_text(q, 2));
       call_note((const char *)sqlite3_column_text(q, 3), (const char *)sqlite3_column_text(q, 4));
+      agy = sqlite3_column_int(q, 5);
     }
     sqlite3_finalize(q);
   }
@@ -8788,19 +8864,16 @@ static int cmd_guard(void) {
   else if ((!strcmp(tool, "read") || !strcmp(tool, "grep")) && secret_file(path)) what = dup_text((const unsigned char *)path);
   if (what) {
     int env = !strcmp(what, "the whole environment");
-    if (sqlite3_prepare_v2(db, "SELECT json_object('hookSpecificOutput', json_object('hookEventName', 'PreToolUse', 'permissionDecision', 'deny',"
-                               " 'permissionDecisionReason', 'ctx guard: this would print ' || ?1 || ', which holds secrets, and whatever a tool"
-                               " prints is sent with every later request of this session. ' || ?2))",
-                           -1, &q, NULL) == SQLITE_OK) {
-      sqlite3_bind_text(q, 1, what, -1, SQLITE_STATIC);
-      sqlite3_bind_text(q, 2,
-                        env ? "Print only the variable you need by name (printenv NAME), or check that it is set with [ -n \"$NAME\" ]."
-                            : "Use it without printing it: load it in the command that needs it (set -a; . ./.env; set +a; CMD) or run"
-                              " that command under doppler run --. For the names alone, read .env.example if there is one.",
-                        -1, SQLITE_STATIC);
-      if (sqlite3_step(q) == SQLITE_ROW) call_say((const char *)sqlite3_column_text(q, 0), "denied");
-      sqlite3_finalize(q);
-    }
+    buf reason = {0};
+    buf_fmt(&reason,
+            "ctx guard: this would print %s, which holds secrets, and whatever a tool"
+            " prints is sent with every later request of this session. %s",
+            what,
+            env ? "Print only the variable you need by name (printenv NAME), or check that it is set with [ -n \"$NAME\" ]."
+                : "Use it without printing it: load it in the command that needs it (set -a; . ./.env; set +a; CMD) or run"
+                  " that command under doppler run --. For the names alone, read .env.example if there is one.");
+    if (reason.p) hook_say_deny(db, reason.p, agy);
+    free(reason.p);
   }
   free(what);
   free(path);
@@ -10910,7 +10983,8 @@ static int hook_from_pic(void) {
 }
 
 static void hook_input(char *source, size_t scap, char *session, size_t ncap) {
-  *source = *session = 0;
+  *source = *session = *hook_event = *hook_harness = *hook_cwd = 0;
+  hook_is_agy = 0;
   struct pollfd pf = {0, POLLIN, 0};
   if (isatty(0) || poll(&pf, 1, 50) <= 0 || !(pf.revents & POLLIN)) return;
   buf in = {0};
@@ -10925,9 +10999,12 @@ static void hook_input(char *source, size_t scap, char *session, size_t ncap) {
   sqlite3 *mem = NULL;
   if (sqlite3_open(":memory:", &mem) == SQLITE_OK) {
     sqlite3_stmt *q = NULL;
-    if (sqlite3_prepare_v2(mem, "SELECT coalesce(json_extract(?1, '$.source'), ''), coalesce(json_extract(?1, '$.session_id'), ''),"
-                                " coalesce(json_extract(?1, '$.hook_event_name'), ''), coalesce(json_extract(?1, '$.harness'), '')"
-                                " WHERE json_valid(?1)",
+    if (sqlite3_prepare_v2(mem, "SELECT coalesce(json_extract(?1, '$.source'), ''),"
+                                " coalesce(json_extract(?1, '$.session_id'), json_extract(?1, '$.conversationId'), ''),"
+                                " coalesce(json_extract(?1, '$.hook_event_name'), json_extract(?1, '$.hookEventName'), ''),"
+                                " coalesce(nullif(json_extract(?1, '$.harness'), ''), CASE WHEN " SQL_IS_AGY " THEN 'antigravity' ELSE '' END),"
+                                " coalesce(nullif(json_extract(?1, '$.cwd'), ''), nullif(json_extract(?1, '$.workspacePaths[0]'), ''), ''),"
+                                " " SQL_IS_AGY " WHERE json_valid(?1)",
                            -1, &q, NULL) == SQLITE_OK) {
       sqlite3_bind_text(q, 1, in.p, (int)in.n, SQLITE_STATIC);
       if (sqlite3_step(q) == SQLITE_ROW) {
@@ -10935,6 +11012,8 @@ static void hook_input(char *source, size_t scap, char *session, size_t ncap) {
         snprintf(session, ncap, "%s", sqlite3_column_text(q, 1));
         snprintf(hook_event, sizeof hook_event, "%s", sqlite3_column_text(q, 2));
         snprintf(hook_harness, sizeof hook_harness, "%s", sqlite3_column_text(q, 3));
+        snprintf(hook_cwd, sizeof hook_cwd, "%s", sqlite3_column_text(q, 4));
+        hook_is_agy = sqlite3_column_int(q, 5);
         call_note(hook_harness, session);
       }
       sqlite3_finalize(q);
@@ -10952,7 +11031,7 @@ static int rules_offer(void) {
   if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) { free(path); return 0; }
   sqlite3_busy_timeout(db, 200);
   char cwd[4096], here[4200] = "";
-  if (!hook_from_pic() && getcwd(cwd, sizeof cwd)) { /* the memory folder Claude Code already loads for this directory */
+  if (!hook_from_pic() && !hook_is_agy && getcwd(cwd, sizeof cwd)) { /* the memory folder Claude Code already loads for this directory */
     const char *cfg = getenv("CLAUDE_CONFIG_DIR"), *home = getenv("HOME");
     char slug[4096];
     snprintf(slug, sizeof slug, "%s", cwd);
@@ -10960,7 +11039,7 @@ static int rules_offer(void) {
     if (cfg && *cfg) snprintf(here, sizeof here, "%s/projects/%s/", cfg, slug);
     else if (home) snprintf(here, sizeof here, "%s/.claude/projects/%s/", home, slug);
   }
-  char *project = current_project(db);
+  char *project = *hook_cwd ? project_for(db, hook_cwd) : current_project(db);
   sqlite3_stmt *q = NULL;
   if (!strcmp(hook_event, "SubagentStart")) { /* a subagent starts without the note; it gets that one line and nothing else */
     if (sqlite3_prepare_v2(db, "SELECT json_object('hookSpecificOutput', json_object('hookEventName', 'SubagentStart', 'additionalContext',"
@@ -11180,12 +11259,7 @@ static int rules_offer(void) {
       }
       if (review_now) sqlite3_exec(rw, "INSERT OR REPLACE INTO ctx_meta(key, value) VALUES ('review_offered', date('now'))", NULL, NULL, NULL);
     }
-    sqlite3_stmt *j = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT json_object('hookSpecificOutput', json_object('hookEventName', 'SessionStart', 'additionalContext', ?1))", -1, &j, NULL) == SQLITE_OK) {
-      sqlite3_bind_text(j, 1, all.p, (int)all.n, SQLITE_STATIC);
-      if (sqlite3_step(j) == SQLITE_ROW) call_say((const char *)sqlite3_column_text(j, 0), "offered");
-      sqlite3_finalize(j);
-    }
+    hook_say_context(db, "SessionStart", all.p, all.n, "offered", hook_is_agy);
     free(all.p);
   }
   free(text.p);
@@ -11728,14 +11802,21 @@ static int hook_post(int post) {
   free(dbp);
   sqlite3_busy_timeout(db, 200);
   sqlite3_stmt *q = NULL;
-  char given[4200] = "", session[128] = "", real[4200], cwd[4200] = "", transcript[4200] = "", *cmd = NULL;
-  int tool = 0, subagent = 0;
+  char given[4200] = "", session[128] = "", real[4200], cwd[4200] = "", transcript[4200] = "", ev[32] = "", *cmd = NULL;
+  int tool = 0, subagent = 0, agy = 0;
   /* A subagent's tool call carries its parent's session_id and transcript_path, and agent_id, which
    * Claude Code gives only from within a subagent. */
-  if (sqlite3_prepare_v2(db, "SELECT coalesce(json_extract(?1, '$.tool_name'), ''), coalesce(json_extract(?1, '$.tool_input.file_path'), ''),"
-                             " coalesce(json_extract(?1, '$.session_id'), ''), coalesce(json_extract(?1, '$.cwd'), ''),"
-                             " json_extract(?1, '$.tool_input.command'), coalesce(json_extract(?1, '$.harness'), ''), coalesce(json_extract(?1, '$.transcript_path'), ''),"
-                             " coalesce(json_extract(?1, '$.agent_id'), '') <> '' WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
+  if (sqlite3_prepare_v2(db, "SELECT coalesce(json_extract(?1, '$.tool_name'), json_extract(?1, '$.toolCall.name'), ''),"
+                             " coalesce(json_extract(?1, '$.tool_input.file_path'), json_extract(?1, '$.toolCall.args.Path'),"
+                             "          json_extract(?1, '$.toolCall.args.AbsolutePath'), json_extract(?1, '$.toolCall.args.TargetFile'), ''),"
+                             " coalesce(json_extract(?1, '$.session_id'), json_extract(?1, '$.conversationId'), ''),"
+                             " coalesce(nullif(json_extract(?1, '$.cwd'), ''), nullif(json_extract(?1, '$.workspacePaths[0]'), ''), ''),"
+                             " coalesce(json_extract(?1, '$.tool_input.command'), json_extract(?1, '$.toolCall.args.CommandLine')),"
+                             " coalesce(nullif(json_extract(?1, '$.harness'), ''), CASE WHEN " SQL_IS_AGY " THEN 'antigravity' ELSE '' END),"
+                             " coalesce(json_extract(?1, '$.transcript_path'), json_extract(?1, '$.transcriptPath'), ''),"
+                             " coalesce(json_extract(?1, '$.agent_id'), '') <> '',"
+                             " coalesce(json_extract(?1, '$.hookEventName'), ''),"
+                             " " SQL_IS_AGY " WHERE json_valid(?1)", -1, &q, NULL) == SQLITE_OK) {
     sqlite3_bind_text(q, 1, in.p, (int)in.n, SQLITE_STATIC);
     if (sqlite3_step(q) == SQLITE_ROW) {
       char name[64];
@@ -11746,6 +11827,8 @@ static int hook_post(int post) {
       snprintf(cwd, sizeof cwd, "%s", sqlite3_column_text(q, 3));
       snprintf(transcript, sizeof transcript, "%s", sqlite3_column_text(q, 6));
       subagent = sqlite3_column_int(q, 7);
+      snprintf(ev, sizeof ev, "%s", sqlite3_column_text(q, 8));
+      agy = sqlite3_column_int(q, 9);
       call_note((const char *)sqlite3_column_text(q, 5), session);
       if (!strcmp(name, "bash") && sqlite3_column_text(q, 4)) cmd = dup_text(sqlite3_column_text(q, 4));
     }
@@ -11754,6 +11837,8 @@ static int hook_post(int post) {
   free(in.p);
   buf note = {0};
   int any = 0;
+  /* Antigravity's PostToolUse expects {} and cannot inject context; PostInvocation/PreInvocation can. */
+  int can_inject = !agy || !strcmp(ev, "PostInvocation") || !strcmp(ev, "PreInvocation");
   /* What a ticket command did is recorded first, so a claim made in this call already brings the
    * prods waiting for its ticket. Hook writes never wait for another process's lock. */
   if (post && cmd && *session) {
@@ -11764,18 +11849,18 @@ static int hook_post(int post) {
   free(cmd);
   /* A prod is delivered before the file is looked at: it matters even when nothing else applies. */
   buf prods = {0};
-  if (post && *session && ticket_prods_take(db, session, &prods)) {
+  if (post && can_inject && *session && ticket_prods_take(db, session, &prods)) {
     buf_add(&note, prods.p, prods.n);
     any = 1;
   }
   free(prods.p);
   char *told = NULL; /* past the point where handing off has cost less: said once a session, and never to a subagent */
-  if (post && !subagent) {
+  if (post && can_inject && !subagent) {
     size_t before = note.n;
     told = handoff_warn(db, session, transcript, &note);
     any |= note.n > before;
   }
-  if (tool && *given && realpath(given, real)) {
+  if (tool && can_inject && *given && realpath(given, real)) {
     size_t len = 0;
     char *file = NULL;
     buf text = {0};
@@ -11833,14 +11918,12 @@ static int hook_post(int post) {
   }
   if (told) signal(SIGPIPE, SIG_IGN); /* a reader gone is a failed write, after which the mark is taken back */
   if (any) {
-    if (sqlite3_prepare_v2(db, "SELECT json_object('hookSpecificOutput', json_object('hookEventName', 'PostToolUse', 'additionalContext', ?1))", -1, &q, NULL) == SQLITE_OK) {
-      sqlite3_bind_text(q, 1, note.p, (int)note.n, SQLITE_STATIC);
-      if (sqlite3_step(q) == SQLITE_ROW && call_say((const char *)sqlite3_column_text(q, 0), "nudged") && told) {
-        free(told); /* sent: the mark stays */
-        told = NULL;
-      }
-      sqlite3_finalize(q);
+    if (hook_say_context(db, "PostToolUse", note.p, note.n, "nudged", agy) && told) {
+      free(told); /* sent: the mark stays */
+      told = NULL;
     }
+  } else if (agy) {
+    call_say("{}", "quiet");
   }
   if (told) unlink(told); /* not sent: not told */
   free(told);
