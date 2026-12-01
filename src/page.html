@@ -272,6 +272,7 @@ table.calls td.n { text-align:right; } table.calls th.n { text-align:right; }
     g.t = g.v === "global" ? "Made one rule for every project from " + g.m.length + " rules: " + g.m[0].t : "Kept apart: " + g.m.map(function (m) { return m.t; }).join(" / ");
   });
   /* and the scope judge's moves and retirements of rules for every project */
+  if (!D.autoscope) D.autoscope = [];
   D.autoscope.forEach(function (a) { a.sc = true; a.q = ""; a.p = a.v === "project" ? "moved to " + a.to : "retired as a status note"; });
   D.auto.concat(D.autosame, D.autoscope).forEach(function (a) { state.auto[a.id] = { undo: false, open: false }; });
   D.same.forEach(function (g) { state.same[g.id] = { c: null, pick: g.pick }; });

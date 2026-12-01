@@ -16887,8 +16887,11 @@ static int scope_auto(sqlite3 *db, int quiet) {
       rule_field(t, "reason", prior, strlen(t) + 1);
       sqlite3_reset(note);
       buf reason = {0};
-      buf_str(&reason, SCOPE_NOTE_REASON ": ");
-      buf_str(&reason, w.p);
+      buf_str(&reason, SCOPE_NOTE_REASON);
+      if (*w.p) {
+        buf_str(&reason, ": ");
+        buf_str(&reason, w.p);
+      }
       buf_add(&reason, "", 1);
       rule_set_status(db, r[i].key, "retired", NULL, reason.p);
       free(reason.p);
@@ -16933,8 +16936,9 @@ static int scope_auto(sqlite3 *db, int quiet) {
  * take that text again. */
 static int scope_undo(sqlite3 *db, const char *arg) {
   char *end = NULL;
+  if (!isdigit((unsigned char)arg[1])) die("usage: ctx rules undo sN");
   long long id = strtoll(arg + 1, &end, 10);
-  if (!arg[1] || *end) die("usage: ctx rules undo sN");
+  if (*end || id <= 0) die("usage: ctx rules undo sN");
   sqlite3_stmt *q = db_prepare(db, "SELECT key, decision, coalesce(project, ''), prior_reason, undone FROM ctx_scope_judged WHERE id = ?1");
   sqlite3_bind_int64(q, 1, id);
   if (sqlite3_step(q) != SQLITE_ROW) die("no automatic decision on rule %s", arg);
@@ -16953,20 +16957,23 @@ static int scope_undo(sqlite3 *db, const char *arg) {
   sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
   if (sqlite3_step(q) != SQLITE_ROW) die("rule %s is gone", rule_short(key));
   int project = !strcmp(decision, "project");
-  if (project && strcmp((const char *)sqlite3_column_text(q, 0), to))
+  const char *cur_proj = (const char *)sqlite3_column_text(q, 0);
+  int still_global = cur_proj && !strcmp(cur_proj, "*");
+  if (project && (!cur_proj || strcmp(cur_proj, to)))
     die("rule %s has moved again since; put it back by hand with: ctx rules move %s --project '*'", rule_short(key), rule_short(key));
   if (!project && strcmp((const char *)sqlite3_column_text(q, 1), "retired"))
     die("rule %s is no longer retired; there is nothing to undo", rule_short(key));
   sqlite3_finalize(q);
-  if (project) rule_resave(db, key, "*", 0, NULL, NULL, NULL);
-  else rule_set_status(db, key, NULL, NULL, prior);
+  int ok = project ? rule_resave(db, key, "*", 0, NULL, NULL, NULL) : rule_set_status(db, key, NULL, NULL, prior);
+  if (!ok) die("rule %s is gone", rule_short(key));
   q = db_prepare(db, "UPDATE ctx_scope_judged SET undone = 1 WHERE id = ?1");
   sqlite3_bind_int64(q, 1, id);
   sqlite3_step(q);
   sqlite3_finalize(q);
   db_exec(db, "COMMIT");
   rules_index(db);
-  printf("rule %s: %s; the judge does not take it again\n", rule_short(key), project ? "back for every project" : "in force again for every project");
+  printf("rule %s: %s; the judge does not take it again\n", rule_short(key),
+         project ? "back for every project" : still_global ? "in force again for every project" : "in force again");
   free(prior);
   free(key);
   return 0;
