@@ -113,5 +113,6 @@ it yourself.
   reporting it, and say which threads are merged, open, in flight, reverted or
   only planned. A session saying "landed" or "installed" is a claim, not proof.
 - When the user states a lasting preference, correction or fact about the
-  project, save it with `ctx remember "TEXT"` (`--project '*'` for every project).
+  project, save it with `ctx remember "TEXT"`. Add `--project '*'` only for how the
+  user works in every project, never for a fact about one project.
 - Secrets are redacted when archived, so a masked value is not a real one.

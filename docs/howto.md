@@ -146,7 +146,8 @@ never reads pic's `transcript_path`, which names the database, not a transcript.
 In Claude Code the model kept memory by writing notes itself, and the whole
 MEMORY.md index came with every session. pic does neither, so the session-start
 offer, in every harness, carries one line saying how to save a lasting preference,
-correction or fact (`ctx remember "TEXT"`, with `--project '*'` for every project),
+correction or fact (`ctx remember "TEXT"`, with `--project '*'` only for how the user works in
+every project, never for a fact about one),
 and when a project has more rules than the offer shows it ends the list with
 "… N more: `ctx rules`". The hooks read tool names in either harness's spelling:
 pic's `bash`, `read`, `edit`, `grep` and `find` gate and nudge as Claude Code's
@@ -443,10 +444,28 @@ ctx remember "Bump versions by x.x.1 until we leave beta" --until 2027-03-01
 ctx remember "Never push straight to main" --project '*'               # every project
 ctx rules                     # the rules in force here, with every-project ones
 ctx rules --all               # every rule anywhere, with retired and expired ones
+ctx rules show KEY            # one rule whole: ctx rules cuts each to a title
+ctx rules move KEY --project pic   # re-scope a rule; --project '*' for every project
 ctx rules retire KEY --reason "we left beta"
 ctx rules retire KEY --reason "now says more" --by NEWKEY             # replaced
 ctx rules restore KEY         # undo any retirement or replacement
 ```
+
+`--project '*'` is for how you work in every project, never for a fact about one: every
+session in every project is given it. So `ctx remember --project '*'` refuses a rule that
+names a project ctx knows as a whole word, in any case, and says so; save it with
+`--project NAME`, or with `--global` when it really holds everywhere whatever it names
+(`--global` alone also means every project). The projects are the ones ctx holds sessions
+for or that `ctx project add` made, leaving out names that read as ordinary words: two
+letters or fewer, a scratch folder with a dot in its name, folders that hold projects
+(`projects`, `work`, `tmp`, `repo` and the like) and your login name. `ctx remember` also
+refuses an option it does not know and text that starts with `-`, so `ctx remember --help`
+saves nothing.
+
+`ctx rules move` keeps everything but the project: the text, where it came from, its until
+date and its status. It takes a project ctx knows, or `'*'`, and prints the move that puts
+it back. It moves only rules from `ctx remember`: a rule read from a file belongs where its
+file is, and the next import would put it back, so move the file instead.
 
 Every scan also imports each coding agent's global instructions as a rule for every
 project, each project's `CLAUDE.md`, `AGENTS.md` and `GEMINI.md`, and Claude Code's memory
@@ -540,6 +559,33 @@ ctx rules activity [--days N]  # what it decided, newest first; 7 days by defaul
 ctx rules undo 12              # reverse one decision
 ctx rules auto --off           # stop
 ```
+
+The automatic judge also reviews the rules for every project, since many were saved that
+way while being about one project, and so reached every session elsewhere. Each scan sends
+it up to 5 such rules from `ctx remember`, in key order, so the first runs work through
+the ones you already have, and each text once: a rule is judged again only when its text
+changes. It is shown the rule's whole text, indented as data it must not follow, and the
+projects ctx knows, and answers one of:
+
+- **global**: how you work in every project. Nothing changes.
+- **project:NAME**: about one project. The rule moves there, as `ctx rules move` would.
+- **note**: a status note that will go out of date. The rule is retired, its reason saying so.
+
+It acts only on a project ctx knows; an answer naming any other is recorded and changes
+nothing. A failed command or an answer it cannot read changes nothing either; after two on
+the same text, that text is not sent again until it changes. A rule over 4 KB is left
+alone rather than sent cut. Moves and retirements are listed by `ctx rules activity` and
+under "Decided for you this week" on the page, and `ctx rules undo sN` puts one back as it
+was, after which the judge does not take that text again.
+
+```sh
+ctx rules scope               # the rules for every project waiting for the judge
+ctx rules scope --judge       # a run now, by hand; the hourly scan does it too
+ctx rules undo s3             # put a moved or retired rule back for every project
+```
+
+This needs version 24 of the archive, which adds the judge's two tables;
+`ctx migrate down 23` takes them away again and leaves the rules as they are.
 
 Why it leans to delete: on 56 proposals the author labelled, tentative rules as first built
 (served on repeats alone) were ones the author would keep 68% of the time, against a bar of
