@@ -963,8 +963,63 @@ static int is_repo_root(const char *dir) {
   return 0;
 }
 
+/* The projects ctx knows: those added with ctx project add, and those it holds sessions for. */
+#define KNOWN_PROJECTS "SELECT project FROM ctx_project UNION SELECT DISTINCT project FROM ctx_doc WHERE kind = 'session'"
+
+static int is_tmp_path(const char *cwd) {
+  if (!cwd) return 0;
+  return !strncmp(cwd, "/tmp/", 5) || !strncmp(cwd, "/private/tmp/", 13) ||
+         !strncmp(cwd, "/var/folders/", 13) || !strncmp(cwd, "/private/var/folders/", 21);
+}
+
+/* Folds a mktemp-style scratch-clone folder name (valet-v13s4.fhruIVrS, flak-audit.Q7XaUb) back
+ * to its known parent project when its longest '-' prefix matches a known non-scratch project.
+ * Outside temp directories, requires a random-looking suffix (mixed case past index 0, or letters
+ * mixed with digits) so names like preflightapi.Backend or valet.2026 are untouched.
+ * Returns 1 and writes the parent to out, else 0. */
+static int project_fold(sqlite3 *db, const char *name, const char *cwd, char *out, size_t cap) {
+  if (!db || !name) return 0;
+  const char *dot = strrchr(name, '.');
+  if (!dot || dot == name) return 0;
+  const char *suf = dot + 1;
+  size_t slen = strlen(suf);
+  if (slen < 4 || slen > 12) return 0;
+  int lower = 0, upper = 0, upper_after0 = 0, digit = 0;
+  for (size_t i = 0; i < slen; i++) {
+    unsigned char c = (unsigned char)suf[i];
+    if (!isalnum(c)) return 0;
+    if (islower(c)) lower = 1;
+    else if (isupper(c)) { upper = 1; if (i > 0) upper_after0 = 1; }
+    else if (isdigit(c)) digit = 1;
+  }
+  int random_suf = (upper_after0 && lower) || (digit && (lower || upper));
+  if (!random_suf && !is_tmp_path(cwd)) return 0;
+  size_t stem = (size_t)(dot - name);
+  if (stem == 0 || stem >= 200 || memchr(name, '.', stem)) return 0;
+  sqlite3_stmt *q = NULL;
+  if (sqlite3_prepare_v2(db, "SELECT project FROM (" KNOWN_PROJECTS ") WHERE project = ?1 COLLATE NOCASE"
+                             " AND instr(project, '.') = 0 ORDER BY project = ?1 DESC LIMIT 1",
+                         -1, &q, NULL) != SQLITE_OK)
+    return 0;
+  int found = 0;
+  for (size_t len = stem; len > 0 && !found;) {
+    sqlite3_bind_text(q, 1, name, (int)len, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) {
+      snprintf(out, cap, "%s", sqlite3_column_text(q, 0));
+      found = 1;
+    }
+    sqlite3_reset(q);
+    if (found) break;
+    while (len > 0 && name[len - 1] != '-') len--;
+    if (len > 0) len--;
+  }
+  sqlite3_finalize(q);
+  return found;
+}
+
 /* The project for a working directory: the longest mapped root, else the name of
- * the repository containing it, else its last path segment. Caller frees. */
+ * the repository containing it, else its last path segment, folding mktemp scratch clones
+ * into their known parent project. Caller frees. */
 static char *project_for(sqlite3 *db, const char *cwd) {
   if (!cwd || !*cwd) return dup_text((const unsigned char *)"unknown");
   sqlite3_stmt *q = db_prepare(db,
@@ -994,7 +1049,11 @@ static char *project_for(sqlite3 *db, const char *cwd) {
     *slash = 0;
   }
   const char *base = strrchr(dir, '/');
-  return dup_text((const unsigned char *)(base && base[1] ? base + 1 : dir));
+  const char *name = base && base[1] ? base + 1 : dir;
+  char folded[200];
+  if (project_fold(db, name, cwd, folded, sizeof folded))
+    return dup_text((const unsigned char *)folded);
+  return dup_text((const unsigned char *)name);
 }
 
 static void turn_day(const turn_t *t, char out[11], const char *fallback) {
@@ -10865,9 +10924,6 @@ static void rule_new(sqlite3 *db, const char *body, const char *project, const c
   rule_save(db, &r);
 }
 
-/* The projects ctx knows: those added with ctx project add, and those it holds sessions for. */
-#define KNOWN_PROJECTS "SELECT project FROM ctx_project UNION SELECT DISTINCT project FROM ctx_doc WHERE kind = 'session'"
-
 /* The known project named, written to out as ctx spells it: the same name, else the one name
  * that differs from it only in case. 0 when there is none. */
 static int project_known(sqlite3 *db, const char *name, char *out, size_t cap) {
@@ -18449,7 +18505,9 @@ static void limit_shares(sqlite3 *db, const char *account, int window, const cha
       while (sqlite3_step(who) == SQLITE_ROW) {
         parts = realloc(parts, (np + 1) * sizeof *parts);
         if (!parts) die("out of memory");
-        snprintf(parts[np].key, sizeof parts[np].key, "%s", sqlite3_column_text(who, 0));
+        const char *raw = (const char *)sqlite3_column_text(who, 0);
+        if (!by_project || !project_fold(db, raw, NULL, parts[np].key, sizeof parts[np].key))
+          snprintf(parts[np].key, sizeof parts[np].key, "%s", raw ? raw : "?");
         parts[np].d = sqlite3_column_double(who, 1);
         parts[np].t = sqlite3_column_double(who, 2);
         dollars += parts[np].d;
@@ -18828,6 +18886,37 @@ static int usage_limits_in(void) {
   return 0;
 }
 
+typedef struct {
+  char in[224], out[200];
+} fold_slot;
+
+typedef struct {
+  fold_slot s[32];
+  size_t n;
+} fold_cache;
+
+static void sql_project_fold(sqlite3_context *cx, int argc, sqlite3_value **argv) {
+  (void)argc;
+  const char *raw = (const char *)sqlite3_value_text(argv[0]);
+  if (!raw) { sqlite3_result_null(cx); return; }
+  if (!strchr(raw, '.')) { sqlite3_result_text(cx, raw, -1, SQLITE_TRANSIENT); return; }
+  fold_cache *c = (fold_cache *)sqlite3_user_data(cx);
+  for (size_t i = 0; c && i < c->n; i++) {
+    if (!strcmp(c->s[i].in, raw)) {
+      sqlite3_result_text(cx, c->s[i].out, -1, SQLITE_TRANSIENT);
+      return;
+    }
+  }
+  char folded[200];
+  const char *res = project_fold(sqlite3_context_db_handle(cx), raw, NULL, folded, sizeof folded) ? folded : raw;
+  if (c && c->n < sizeof c->s / sizeof c->s[0] && strlen(raw) < sizeof c->s[0].in && strlen(res) < sizeof c->s[0].out) {
+    snprintf(c->s[c->n].in, sizeof c->s[c->n].in, "%s", raw);
+    snprintf(c->s[c->n].out, sizeof c->s[c->n].out, "%s", res);
+    c->n++;
+  }
+  sqlite3_result_text(cx, res, -1, SQLITE_TRANSIENT);
+}
+
 /* ctx usage [--hours N | --days N] [--by session|project|harness|model|account]: spend and tokens
  * over a recent window, most first, a subagent counted under the session that started it. */
 static int usage_report(int argc, char **argv) {
@@ -18839,10 +18928,12 @@ static int usage_report(int argc, char **argv) {
     else if (!strcmp(argv[i], "--by") && i + 1 < argc) by = argv[++i];
     else die("usage: ctx usage [--hours N | --days N] [--by session|project|harness|model|account]");
   }
-  const char *key = !strcmp(by, "session") ? "coalesce(parent, session)" : !strcmp(by, "project") ? "coalesce(project, '?')" : !strcmp(by, "harness") ? "harness"
+  const char *key = !strcmp(by, "session") ? "coalesce(parent, session)" : !strcmp(by, "project") ? "ctx_project_fold(coalesce(project, '?'))" : !strcmp(by, "harness") ? "harness"
                     : !strcmp(by, "model") ? "model" : !strcmp(by, "account") ? "coalesce(account, 'unknown') || char(9) || coalesce(plan, '')" : NULL;
   if (!key) die("ctx usage: --by is one of session, project, harness, model, account");
   sqlite3 *db = ctx_open();
+  fold_cache fcache = {0};
+  sqlite3_create_function(db, "ctx_project_fold", 1, SQLITE_UTF8, &fcache, sql_project_fold, NULL, NULL);
   char since[32], until[32];
   iso_time(now_time() - (time_t)hours * 3600, since);
   iso_time(now_time(), until);
@@ -18863,7 +18954,7 @@ static int usage_report(int argc, char **argv) {
   }
   buf sql = {0};
   buf_fmt(&sql, "SELECT %s AS k, sum(coalesce(dollars, 0)), sum(dollars IS NULL), sum(input + write_5m + write_1h + cache_read + output), count(*),"
-                " count(DISTINCT CASE WHEN parent IS NOT NULL THEN session END), group_concat(DISTINCT coalesce(project, '?')), group_concat(DISTINCT model),"
+                " count(DISTINCT CASE WHEN parent IS NOT NULL THEN session END), group_concat(DISTINCT ctx_project_fold(coalesce(project, '?'))), group_concat(DISTINCT model),"
                 " group_concat(DISTINCT harness) FROM ctx_usage WHERE at >= ?1 AND at <= ?2 GROUP BY k ORDER BY 2 DESC, 4 DESC", key);
   sqlite3_stmt *q = db_prepare(db, sql.p);
   sqlite3_bind_text(q, 1, since, -1, SQLITE_STATIC);

@@ -5446,6 +5446,79 @@ printf '{"hookEventName":"PostToolUse","conversationId":"agy-s1","cwd":"%s","too
 printf '{"hookEventName":"Stop","conversationId":"agy-s1","cwd":"%s","transcriptPath":"%s/transcript_full.jsonl"}' "$T/agy/proj" "$T/agy" | "$CTX" hook > "$T/agy/stop.json"
 [ "$(cat "$T/agy/stop.json")" = "{}" ] || fail "agy hook stop should print {}: $(cat "$T/agy/stop.json")"
 
+# Scratch-clone project folding: mktemp-style folders (valet-v13s4.fhruIVrS, pic-relay-fix.Ab12Cd)
+# fold into their longest known non-scratch parent project, while non-scratch dot names
+# (preflightapi.backend) and unknown prefixes (orphan-1.Ab12Cd) stay as they are. Historical
+# ctx_usage rows also roll up into their parent in `ctx usage --by project` and limit shares.
+export CTX_DB="$T/fold.sqlite"
+"$CTX" init >/dev/null
+mkdir -p "$T/fold/valet" "$T/fold/pic" "$T/fold/pic-relay" "$T/fold/preflightapi" "$T/fold/preflightapi.backend"
+"$CTX" project add valet --root "$T/fold/valet" >/dev/null
+"$CTX" project add pic --root "$T/fold/pic" >/dev/null
+"$CTX" project add pic-relay --root "$T/fold/pic-relay" >/dev/null
+"$CTX" project add preflightapi --root "$T/fold/preflightapi" >/dev/null
+cat > "$T/fold/s1.jsonl" <<EOF
+{"type":"user","uuid":"fu1","timestamp":"2026-11-30T10:00:00Z","sessionId":"fs1","cwd":"/tmp/valet-v13s4.fhruIVrS","message":{"role":"user","content":"scratch valet work"}}
+{"type":"assistant","uuid":"fa1","timestamp":"2026-11-30T10:00:05Z","sessionId":"fs1","cwd":"/tmp/valet-v13s4.fhruIVrS","message":{"role":"assistant","content":"done"}}
+EOF
+"$CTX" archive "$T/fold/s1.jsonl" >/dev/null
+[ "$("$CTX" sql "SELECT project FROM ctx_doc WHERE kind = 'session' LIMIT 1")" = "valet" ] || fail "fold: valet-v13s4.fhruIVrS folds into valet"
+cat > "$T/fold/s2.jsonl" <<EOF
+{"type":"user","uuid":"fu2","timestamp":"2026-11-30T10:01:00Z","sessionId":"fs2","cwd":"/tmp/pic-relay-fix.Ab12Cd","message":{"role":"user","content":"scratch relay work"}}
+{"type":"assistant","uuid":"fa2","timestamp":"2026-11-30T10:01:05Z","sessionId":"fs2","cwd":"/tmp/pic-relay-fix.Ab12Cd","message":{"role":"assistant","content":"done"}}
+EOF
+"$CTX" archive "$T/fold/s2.jsonl" >/dev/null
+[ "$("$CTX" sql "SELECT project FROM ctx_doc WHERE kind = 'session' AND project = 'pic-relay'")" = "pic-relay" ] || fail "fold: longest prefix pic-relay beats pic"
+cat > "$T/fold/s3.jsonl" <<EOF
+{"type":"user","uuid":"fu3","timestamp":"2026-11-30T10:02:00Z","sessionId":"fs3","cwd":"/Users/demo/projects/preflightapi.backend","message":{"role":"user","content":"real dot project"}}
+{"type":"assistant","uuid":"fa3","timestamp":"2026-11-30T10:02:05Z","sessionId":"fs3","cwd":"/Users/demo/projects/preflightapi.backend","message":{"role":"assistant","content":"done"}}
+EOF
+"$CTX" archive "$T/fold/s3.jsonl" >/dev/null
+[ "$("$CTX" sql "SELECT project FROM ctx_doc WHERE kind = 'session' AND project = 'preflightapi.backend'")" = "preflightapi.backend" ] || fail "fold: lowercase suffix outside /tmp stays preflightapi.backend"
+cat > "$T/fold/s3b.jsonl" <<EOF
+{"type":"user","uuid":"fu3b","timestamp":"2026-11-30T10:02:10Z","sessionId":"fs3b","cwd":"/Users/demo/projects/preflightapi.Backend","message":{"role":"user","content":"titlecase dot project"}}
+{"type":"assistant","uuid":"fa3b","timestamp":"2026-11-30T10:02:15Z","sessionId":"fs3b","cwd":"/Users/demo/projects/preflightapi.Backend","message":{"role":"assistant","content":"done"}}
+EOF
+"$CTX" archive "$T/fold/s3b.jsonl" >/dev/null
+[ "$("$CTX" sql "SELECT project FROM ctx_doc WHERE kind = 'session' AND project = 'preflightapi.Backend'")" = "preflightapi.Backend" ] || fail "fold: TitleCase suffix outside /tmp stays preflightapi.Backend"
+cat > "$T/fold/s3c.jsonl" <<EOF
+{"type":"user","uuid":"fu3c","timestamp":"2026-11-30T10:02:20Z","sessionId":"fs3c","cwd":"/Users/demo/projects/valet.2026","message":{"role":"user","content":"year dot project"}}
+{"type":"assistant","uuid":"fa3c","timestamp":"2026-11-30T10:02:25Z","sessionId":"fs3c","cwd":"/Users/demo/projects/valet.2026","message":{"role":"assistant","content":"done"}}
+EOF
+"$CTX" archive "$T/fold/s3c.jsonl" >/dev/null
+[ "$("$CTX" sql "SELECT project FROM ctx_doc WHERE kind = 'session' AND project = 'valet.2026'")" = "valet.2026" ] || fail "fold: all-digit year suffix outside /tmp stays valet.2026"
+cat > "$T/fold/s3d.jsonl" <<EOF
+{"type":"user","uuid":"fu3d","timestamp":"2026-11-30T10:02:30Z","sessionId":"fs3d","cwd":"/private/var/folders/xx/yy/T/valet-tmp.abcd","message":{"role":"user","content":"macos tmpdir lowercase suffix"}}
+{"type":"assistant","uuid":"fa3d","timestamp":"2026-11-30T10:02:35Z","sessionId":"fs3d","cwd":"/private/var/folders/xx/yy/T/valet-tmp.abcd","message":{"role":"assistant","content":"done"}}
+EOF
+"$CTX" archive "$T/fold/s3d.jsonl" >/dev/null
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_doc WHERE kind = 'session' AND project = 'valet-tmp.abcd'")" = 0 ] || fail "fold: /private/var/folders lowercase suffix folds into valet"
+cat > "$T/fold/s4.jsonl" <<EOF
+{"type":"user","uuid":"fu4","timestamp":"2026-11-30T10:03:00Z","sessionId":"fs4","cwd":"/tmp/orphan-1.Ab12Cd","message":{"role":"user","content":"unknown prefix"}}
+{"type":"assistant","uuid":"fa4","timestamp":"2026-11-30T10:03:05Z","sessionId":"fs4","cwd":"/tmp/orphan-1.Ab12Cd","message":{"role":"assistant","content":"done"}}
+EOF
+"$CTX" archive "$T/fold/s4.jsonl" >/dev/null
+[ "$("$CTX" sql "SELECT project FROM ctx_doc WHERE kind = 'session' AND project = 'orphan-1.Ab12Cd'")" = "orphan-1.Ab12Cd" ] || fail "fold: unknown prefix stays as is"
+# Historical ctx_usage rows roll up under their parent project in ctx usage --by project and limit shares
+"$CTX" sql "INSERT INTO ctx_usage(harness, session, msg, project, account, plan, model, at, input, write_5m, write_1h, cache_read, output, dollars) VALUES
+  ('claude', 'u1', 'm1', 'valet', 'anthropic:a@b', 'Ultra', 'claude-opus-5-5', '2026-11-30T10:10:00Z', 100, 0, 0, 0, 50, 10.0),
+  ('claude', 'u2', 'm2', 'valet-v13s4.fhruIVrS', 'anthropic:a@b', 'Ultra', 'claude-opus-5-5', '2026-11-30T10:15:00Z', 100, 0, 0, 0, 50, 5.0),
+  ('claude', 'u3', 'm3', 'valet-v13s3.ICXRE0Xq', 'anthropic:a@b', 'Ultra', 'claude-opus-5-5', '2026-11-30T10:16:00Z', 100, 0, 0, 0, 50, 5.0)" >/dev/null
+"$CTX" sql "INSERT INTO ctx_limit(account, window, at, used, resets_at, source) VALUES
+  ('anthropic:a@b', 10080, '2026-11-30T10:00:00Z', 10.0, 1900000000, 'statusline'),
+  ('anthropic:a@b', 10080, '2026-11-30T10:20:00Z', 30.0, 1900000000, 'statusline')" >/dev/null
+FOLD_OUT=$(CTX_NOW=2026-11-30T12:00:00Z "$CTX" usage --hours 24 --by project)
+printf '%s\n' "$FOLD_OUT" | grep -qE '20\.00 .* 20\.0  valet$' || fail "fold: usage rolls scratch rows and week% into valet: $FOLD_OUT"
+printf '%s\n' "$FOLD_OUT" | grep -q 'valet-v13' && fail "fold: scratch clone rows should not appear separately: $FOLD_OUT"
+# Long (>200-byte) names must not collide in sql_project_fold's cache
+LONG_BASE="valet-$(printf 'a%.0s' $(seq 1 190))"
+"$CTX" sql "INSERT INTO ctx_usage(harness, session, msg, project, account, plan, model, at, input, write_5m, write_1h, cache_read, output, dollars) VALUES
+  ('claude', 'u4', 'm4', '${LONG_BASE}.Ab12CdEf', 'anthropic:a@b', 'Ultra', 'claude-opus-5-5', '2026-11-30T10:17:00Z', 100, 0, 0, 0, 50, 3.0),
+  ('claude', 'u5', 'm5', '${LONG_BASE}.Ab', 'anthropic:a@b', 'Ultra', 'claude-opus-5-5', '2026-11-30T10:18:00Z', 100, 0, 0, 0, 50, 7.0)" >/dev/null
+FOLD_LONG=$(CTX_NOW=2026-11-30T12:00:00Z "$CTX" usage --hours 24 --by project)
+printf '%s\n' "$FOLD_LONG" | grep -qE '23\.00 .*  valet$' || fail "fold: long scratch folds into valet without absorbing 2-char suffix: $FOLD_LONG"
+printf '%s\n' "$FOLD_LONG" | grep -qE '7\.00 .*  '"${LONG_BASE}\.Ab$" || fail "fold: 2-char suffix stays separate from long scratch: $FOLD_LONG"
+
 # The skill eval harness works end to end with a stand-in for the model.
 PYTHONDONTWRITEBYTECODE=1 python3 "$(dirname "$0")/../eval/test_eval.py" "$CTX" || fail "eval harness"
 
