@@ -492,6 +492,7 @@ CREATE TABLE IF NOT EXISTS ctx_usage(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS ctx_usage_at ON ctx_usage(at);
 CREATE INDEX IF NOT EXISTS ctx_usage_session ON ctx_usage(session);
+CREATE INDEX IF NOT EXISTS ctx_usage_account ON ctx_usage(account, plan, at) WHERE account IS NOT NULL;
 
 -- The logins ctx has seen in each Claude Code config folder, from when it first saw each. A
 -- response is given the login seen latest at or before its time; one older than every login seen
