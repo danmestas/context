@@ -968,13 +968,15 @@ static int is_repo_root(const char *dir) {
 
 static int is_tmp_path(const char *cwd) {
   if (!cwd) return 0;
-  return !strncmp(cwd, "/tmp/", 5) || !strncmp(cwd, "/private/tmp/", 13) || !strncmp(cwd, "/var/folders/", 13);
+  return !strncmp(cwd, "/tmp/", 5) || !strncmp(cwd, "/private/tmp/", 13) ||
+         !strncmp(cwd, "/var/folders/", 13) || !strncmp(cwd, "/private/var/folders/", 21);
 }
 
 /* Folds a mktemp-style scratch-clone folder name (valet-v13s4.fhruIVrS, flak-audit.Q7XaUb) back
  * to its known parent project when its longest '-' prefix matches a known non-scratch project.
- * Outside temp directories, requires mixed case or a digit in the suffix so domain/package names
- * like preflightapi.backend are untouched. Returns 1 and writes the parent to out, else 0. */
+ * Outside temp directories, requires a random-looking suffix (mixed case past index 0, or letters
+ * mixed with digits) so names like preflightapi.Backend or valet.2026 are untouched.
+ * Returns 1 and writes the parent to out, else 0. */
 static int project_fold(sqlite3 *db, const char *name, const char *cwd, char *out, size_t cap) {
   if (!db || !name) return 0;
   const char *dot = strrchr(name, '.');
@@ -982,13 +984,16 @@ static int project_fold(sqlite3 *db, const char *name, const char *cwd, char *ou
   const char *suf = dot + 1;
   size_t slen = strlen(suf);
   if (slen < 4 || slen > 12) return 0;
-  int mixed = 0;
+  int lower = 0, upper = 0, upper_after0 = 0, digit = 0;
   for (size_t i = 0; i < slen; i++) {
     unsigned char c = (unsigned char)suf[i];
     if (!isalnum(c)) return 0;
-    if (isupper(c) || isdigit(c)) mixed = 1;
+    if (islower(c)) lower = 1;
+    else if (isupper(c)) { upper = 1; if (i > 0) upper_after0 = 1; }
+    else if (isdigit(c)) digit = 1;
   }
-  if (!mixed && !is_tmp_path(cwd)) return 0;
+  int random_suf = (upper_after0 && lower) || (digit && (lower || upper));
+  if (!random_suf && !is_tmp_path(cwd)) return 0;
   size_t stem = (size_t)(dot - name);
   if (stem == 0 || stem >= 200 || memchr(name, '.', stem)) return 0;
   sqlite3_stmt *q = NULL;
@@ -18882,7 +18887,7 @@ static int usage_limits_in(void) {
 }
 
 typedef struct {
-  char in[200], out[200];
+  char in[224], out[200];
 } fold_slot;
 
 typedef struct {
@@ -18904,7 +18909,7 @@ static void sql_project_fold(sqlite3_context *cx, int argc, sqlite3_value **argv
   }
   char folded[200];
   const char *res = project_fold(sqlite3_context_db_handle(cx), raw, NULL, folded, sizeof folded) ? folded : raw;
-  if (c && c->n < sizeof c->s / sizeof c->s[0]) {
+  if (c && c->n < sizeof c->s / sizeof c->s[0] && strlen(raw) < sizeof c->s[0].in && strlen(res) < sizeof c->s[0].out) {
     snprintf(c->s[c->n].in, sizeof c->s[c->n].in, "%s", raw);
     snprintf(c->s[c->n].out, sizeof c->s[c->n].out, "%s", res);
     c->n++;
