@@ -3856,7 +3856,7 @@ CLAUDE_CONFIG_DIR="$XC" "$CTX" scan >/dev/null
 "$CTX" forget 5e550000-0000-0000-0000-00000000000 2>/dev/null && fail "an ambiguous prefix is refused"
 export CTX_DB="$T/rebuild.sqlite"
 "$CTX" init >/dev/null
-[ "$("$CTX" sql "PRAGMA user_version")" = 24 ] || fail "a new file is at the current version"
+[ "$("$CTX" sql "PRAGMA user_version")" = 25 ] || fail "a new file is at the current version"
 [ "$("$CTX" sql "SELECT value FROM ctx_meta WHERE key='derived_version'")" = 7 ] || fail "derived version recorded"
 printf '{"uuid":"rb-1","timestamp":"2026-09-01T10:00:00Z","cwd":"/w/rb","message":{"role":"user","content":"the capybara rollout"}}\n{"uuid":"rb-2","timestamp":"2026-09-01T10:00:05Z","cwd":"/w/rb","message":{"role":"assistant","content":"rolled out the capybara"}}\n' > "$T/ab12cd99-rb.jsonl"
 "$CTX" archive "$T/ab12cd99-rb.jsonl" >/dev/null
@@ -3878,7 +3878,7 @@ grep -q 'rebuilding it once' "$T/rb.err" || fail "an old index is rebuilt on ope
 "$CTX" sql "DROP TABLE ctx_meta" >/dev/null; "$CTX" sql "PRAGMA user_version = 1" >/dev/null
 "$CTX" search --all capybara 2>"$T/rb3.err" | grep -q capybara || fail "an unversioned file still works"
 [ -s "$T/rb3.err" ] && fail "an unversioned file is upgraded without a rebuild"
-[ "$("$CTX" sql "PRAGMA user_version")" = 24 ] || fail "and is marked current"
+[ "$("$CTX" sql "PRAGMA user_version")" = 25 ] || fail "and is marked current"
 
 # Docs tickets: every documentation problem ctx finds becomes a ticket, once each, without the
 # person's sign-off, and the overview shows who holds it and carries a prod to that session.
@@ -5298,12 +5298,12 @@ CTX_NOW=2026-11-21T12:00:00Z "$CTX" usage handoff --recompute >/dev/null
 python3 "$M" make21 "$T/mig/e21.sqlite" test/v21-state.sql schema/index.sql "$(python3 "$M" q "$CTX_DB" "SELECT value FROM ctx_meta WHERE key = 'derived_version'")"
 python3 "$M" schema "$T/mig/e21.sqlite" "$T/mig/e21.schema"
 # refusals, and a plan that changes nothing without --yes
-"$CTX" migrate down 24 2>"$T/mig/err" && fail "migrate down to the archive's own version is refused"
-grep -q 'not above 24' "$T/mig/err" || fail "migrate: says why: $(cat "$T/mig/err")"
+"$CTX" migrate down 25 2>"$T/mig/err" && fail "migrate down to the archive's own version is refused"
+grep -q 'not above 25' "$T/mig/err" || fail "migrate: says why: $(cat "$T/mig/err")"
 "$CTX" migrate down 20 2>"$T/mig/err" && fail "migrate down with no script for the way is refused"
 grep -q 'no script from version 21 to 20' "$T/mig/err" || fail "migrate: names the missing script: $(cat "$T/mig/err")"
 "$CTX" migrate down 21 > "$T/mig/plan" || fail "migrate: the plan"
-grep -q '24-down.sql' "$T/mig/plan" && grep -q '23-down.sql' "$T/mig/plan" && grep -q '22-down.sql' "$T/mig/plan" && grep -q 'Run it again with --yes' "$T/mig/plan" || fail "migrate: the plan names each script: $(cat "$T/mig/plan")"
+grep -q '25-down.sql' "$T/mig/plan" && grep -q '24-down.sql' "$T/mig/plan" && grep -q '23-down.sql' "$T/mig/plan" && grep -q '22-down.sql' "$T/mig/plan" && grep -q 'Run it again with --yes' "$T/mig/plan" || fail "migrate: the plan names each script: $(cat "$T/mig/plan")"
 grep -q 'Any newer ctx run against this archive.*upgrades it again, so install the older ctx first' "$T/mig/plan" || fail "migrate: the plan says a newer ctx upgrades the archive again: $(cat "$T/mig/plan")"
 # every step is one transaction: when 22-down.sql fails, the later scripts' parts are undone too
 python3 "$M" run "$CTX_DB" /dev/stdin <<'EOF'
@@ -5311,12 +5311,24 @@ CREATE TRIGGER mig_hold BEFORE DELETE ON ctx_meta WHEN old.key GLOB 'plan-told:*
 EOF
 "$CTX" migrate down 21 --yes >/dev/null 2>"$T/mig/err" && fail "migrate: a failing step fails the whole"
 grep -q 'nothing was changed' "$T/mig/err" || fail "migrate: says nothing was changed: $(cat "$T/mig/err")"
-[ "$(python3 "$M" q "$CTX_DB" "SELECT (SELECT user_version FROM pragma_user_version) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_account_seen') || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name = 'purpose') || ' ' || (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_scope_judged)")" = "24 1 1 3 1" ] || fail "migrate: a failed run leaves the archive at 24 as it was"
+[ "$(python3 "$M" q "$CTX_DB" "SELECT (SELECT user_version FROM pragma_user_version) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_account_seen') || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name = 'purpose') || ' ' || (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_scope_judged) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_usage_account')")" = "25 1 1 3 1 1" ] || fail "migrate: a failed run leaves the archive at 25 as it was"
 python3 "$M" run "$CTX_DB" /dev/stdin <<'EOF'
 DROP TRIGGER mig_hold;
 EOF
-[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 24 ] || fail "migrate: nothing changes without --yes"
-# down one version: exactly the schema the up scripts make at 23, every version-23 table as it was
+[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 25 ] || fail "migrate: nothing changes without --yes"
+# down one version: exactly the schema the up scripts make at 24, every version-24 table as it was
+cp "$T/mig/e21.sqlite" "$T/mig/e24.sqlite"
+python3 "$M" run "$T/mig/e24.sqlite" schema/migrate/22-up.sql
+python3 "$M" run "$T/mig/e24.sqlite" schema/migrate/23-up.sql
+python3 "$M" run "$T/mig/e24.sqlite" schema/migrate/24-up.sql
+python3 "$M" schema "$T/mig/e24.sqlite" "$T/mig/e24.schema"
+cp "$CTX_DB" "$T/mig/r25.sqlite"
+python3 "$M" dump-like "$T/mig/r25.sqlite" "$T/mig/d24.json" "$T/mig/e24.sqlite"
+CTX_DB="$T/mig/r25.sqlite" "$CTX" migrate down 24 --yes | grep -q 'at version 24' || fail "migrate down 24 --yes"
+[ "$(python3 "$M" q "$T/mig/r25.sqlite" "PRAGMA user_version")" = 24 ] || fail "migrate: user_version is 24"
+python3 "$M" same-schema "$T/mig/r25.sqlite" "$T/mig/e24.schema" || fail "migrate: 25-down.sql leaves version 24's schema, no more and no less"
+python3 "$M" same-rows "$T/mig/r25.sqlite" "$T/mig/d24.json" || fail "migrate: 25-down.sql leaves every version-24 table as it was"
+# down to 23: exactly the schema the up scripts make at 23, every version-23 table as it was
 cp "$T/mig/e21.sqlite" "$T/mig/e23.sqlite"
 python3 "$M" run "$T/mig/e23.sqlite" schema/migrate/22-up.sql
 python3 "$M" run "$T/mig/e23.sqlite" schema/migrate/23-up.sql
@@ -5346,14 +5358,22 @@ INSERT INTO ctx_usage_read(path, offset) VALUES ('/somewhere/m-1.jsonl', 99);
 EOF
 python3 "$M" run "$MS" schema/migrate/23-up.sql
 python3 "$M" run "$MS" schema/migrate/24-up.sql
-[ "$(python3 "$M" q "$MS" "PRAGMA user_version")" = 24 ] || fail "migrate: 24-up.sql leaves version 24"
+python3 "$M" run "$MS" schema/migrate/25-up.sql
+[ "$(python3 "$M" q "$MS" "PRAGMA user_version")" = 25 ] || fail "migrate: 25-up.sql leaves version 25"
 [ "$(python3 "$M" q "$MS" "SELECT (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_usage_read) || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name IN ('folder', 'purpose'))")" = "0 0 2" ] || fail "migrate: 23-up.sql rebuilds ctx_usage and reads again"
 # up by ctx itself, which must come to the same schema
 "$CTX" sql "SELECT 1" >/dev/null
-[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 24 ] || fail "migrate: ctx brings the archive up to 24"
-python3 "$M" schema "$CTX_DB" "$T/mig/r23.schema"
-python3 "$M" same-schema "$MS" "$T/mig/r23.schema" || fail "migrate: the up scripts make the schema ctx makes"
+[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 25 ] || fail "migrate: ctx brings the archive up to 25"
+python3 "$M" schema "$CTX_DB" "$T/mig/r25.schema"
+python3 "$M" same-schema "$MS" "$T/mig/r25.schema" || fail "migrate: the up scripts make the schema ctx makes"
 python3 "$M" same-rows "$CTX_DB" "$T/mig/d21.json" || fail "migrate: going up leaves every version-21 table as it was"
+# covering indexes are used for project-scoped search and account_label_tagged, and NULL chunk project still matches doc project
+"$CTX" sql "EXPLAIN QUERY PLAN SELECT c.id FROM ctx_chunk_fts CROSS JOIN ctx_chunk p INDEXED BY ctx_chunk_meta ON p.id = ctx_chunk_fts.rowid AND (p.project IS NULL OR p.project IN ('m', '*')) CROSS JOIN ctx_doc d ON d.id = p.doc_id CROSS JOIN ctx_chunk c ON c.id = p.id WHERE ctx_chunk_fts MATCH '\"alpha\"' ORDER BY ctx_chunk_fts.rank LIMIT 12" | grep -q 'COVERING INDEX ctx_chunk_meta' || fail "perf: search uses covering index ctx_chunk_meta"
+"$CTX" sql "EXPLAIN QUERY PLAN SELECT account, min(at) FROM ctx_usage WHERE account IS NOT NULL AND account >= 'openai:' AND account < 'openai;' AND coalesce(plan, '') = 'api-key' GROUP BY account" | grep -q 'COVERING INDEX ctx_usage_account' || fail "perf: account_label_tagged uses covering index ctx_usage_account"
+cp "$CTX_DB" "$T/mig/nullproj.sqlite"
+CTX_DB="$T/mig/nullproj.sqlite" "$CTX" sql "UPDATE ctx_chunk SET project = NULL" >/dev/null
+mkdir -p "$T/mig/w/m"
+(cd "$T/mig/w/m" && CTX_DB="$T/mig/nullproj.sqlite" "$CTX" search migration) | grep -q 'step 0 of the \[migration\]' || fail "perf: project-scoped search still finds chunks with NULL project via ctx_doc"
 CTX_DB="$MS" CLAUDE_CONFIG_DIR="$T/mig/cfg" CODEX_HOME="$T/none" CTX_PIC_DB= "$CTX" usage collect >/dev/null
 [ "$(python3 "$M" q "$MS" "SELECT count(*) || ' ' || count(folder) FROM ctx_usage")" = "3 3" ] || fail "migrate: the spend is read again into the new table"
 # and down again, both ways up: version 21, trunk's schema, the same rows

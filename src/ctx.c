@@ -34,7 +34,7 @@
 #include "migrate.h"
 
 #define CTX_VERSION "0.0.1"
-#define CTX_USER_VERSION 24    /* PRAGMA user_version once initialized */
+#define CTX_USER_VERSION 25    /* PRAGMA user_version once initialized */
 #define CTX_DERIVED_VERSION 7 /* raise when schema/index.sql changes; ctx then rebuilds */
 
 /* A tool's output is kept up to this size at each end; the middle is cut. */
@@ -1430,16 +1430,23 @@ static char *current_project(sqlite3 *db) {
 
 /* Runs the search; prints hits and returns how many there were. */
 static int search_run(sqlite3 *db, const char *match, const char *project, int limit, int history, const char *as_of) {
-  /* retired material is removed before a model can see it, not just labeled */
+  /* retired material is removed before a model can see it, not just labeled; project and status
+   * are checked through ctx_chunk_meta and ctx_doc first so non-matching hits never read chunk bodies */
   static const char head[] =
-      "SELECT c.id, coalesce(c.project, d.project), d.kind, coalesce(c.heading,''), substr(coalesce(c.at,''),1,10),"
+      "SELECT c.id, coalesce(p.project, d.project), d.kind, coalesce(c.heading,''), substr(coalesce(c.at,''),1,10),"
       "       snippet(ctx_chunk_fts, 1, '[', ']', ' ... ', 40), CASE WHEN d.kind = 'doc' THEN d.name END"
       " FROM ctx_chunk_fts"
-      " JOIN ctx_chunk c ON c.id = ctx_chunk_fts.rowid"
-      " JOIN ctx_doc d ON d.id = c.doc_id"
-      " WHERE ctx_chunk_fts MATCH ?1 AND (?2 IS NULL OR coalesce(c.project, d.project) IN (?2, '*'))";
-  static const char current[] = " AND (?4 OR coalesce(d.status, '') NOT IN ('superseded', 'retracted', 'retired', 'replaced', 'expired', 'faded'))";
+      " CROSS JOIN ctx_chunk p INDEXED BY ctx_chunk_meta ON p.id = ctx_chunk_fts.rowid"
+      "   AND (?2 IS NULL OR p.project IS NULL OR p.project IN (?2, '*'))"
+      " CROSS JOIN ctx_doc d ON d.id = p.doc_id"
+      "   AND (?2 IS NULL OR coalesce(p.project, d.project) IN (?2, '*'))";
+  static const char current[] =
+      " AND (?4 OR coalesce(d.status, '') NOT IN ('superseded', 'retracted', 'retired', 'replaced', 'expired', 'faded'))"
+      " CROSS JOIN ctx_chunk c ON c.id = p.id"
+      " WHERE ctx_chunk_fts MATCH ?1";
   static const char then[] =
+      " CROSS JOIN ctx_chunk c ON c.id = p.id"
+      " WHERE ctx_chunk_fts MATCH ?1"
       " AND ?4 IS NOT NULL AND ((d.kind = 'session' AND substr(c.at, 1, 10) <= ?5)"
       "  OR (d.kind = 'source' AND EXISTS (SELECT 1 FROM ctx_source_meta m WHERE m.doc_id = d.id AND m.added_at <= ?5"
       "      AND coalesce(m.valid_from, '') <= ?5 AND (m.valid_until IS NULL OR m.valid_until > ?5))" /* no date: valid from the start */
@@ -4486,7 +4493,11 @@ static int cmd_scan(const char *root_arg) {
     }
   }
   if (!root_arg || strcmp(root_arg, "--pic")) findings_run(db); /* not for a pic hook's quick scan */
-  if (!root_arg) usage_scan(db, 0, USAGE_SCAN_MS); /* every harness's new responses; a scan of one folder is about turns */
+  if (!root_arg) {
+    usage_scan(db, 0, USAGE_SCAN_MS); /* every harness's new responses; a scan of one folder is about turns */
+    /* incrementally merge FTS5 segments so search stays fast without blocking a scan */
+    sqlite3_exec(db, "INSERT INTO ctx_chunk_fts(ctx_chunk_fts, rank) VALUES('merge', 500)", NULL, NULL, NULL);
+  }
   sqlite3_close(db);
   printf("%ld transcripts read\n", ran);
   if (doc_changes) printf("%ld documents changed\n", doc_changes);
@@ -9139,6 +9150,15 @@ static int cmd_inject(void) {
   buf text = {0};
   int hits = 0;
   if (sqlite3_prepare_v2(db,
+          "SELECT c.id, c.heading, substr(coalesce(c.at, ''), 1, 10), snippet(ctx_chunk_fts, 1, '', '', ' ... ', 24), ctx_chunk_fts.rank"
+          " FROM ctx_chunk_fts"
+          " CROSS JOIN ctx_chunk p INDEXED BY ctx_chunk_meta ON p.id = ctx_chunk_fts.rowid AND (p.project IS NULL OR p.project = ?2)"
+          " CROSS JOIN ctx_doc d ON d.id = p.doc_id AND d.kind = 'session' AND coalesce(p.project, d.project) = ?2"
+          "   AND coalesce(d.status, '') = '' AND d.name NOT IN (SELECT technote FROM ctx_capture_day WHERE session = ?3)"
+          " CROSS JOIN ctx_chunk c ON c.id = p.id"
+          " WHERE ctx_chunk_fts MATCH ?1"
+          " ORDER BY ctx_chunk_fts.rank LIMIT ?4", -1, &q, NULL) == SQLITE_OK ||
+      sqlite3_prepare_v2(db,
           "SELECT c.id, c.heading, substr(coalesce(c.at, ''), 1, 10), snippet(ctx_chunk_fts, 1, '', '', ' ... ', 24), ctx_chunk_fts.rank"
           " FROM ctx_chunk_fts JOIN ctx_chunk c ON c.id = ctx_chunk_fts.rowid JOIN ctx_doc d ON d.id = c.doc_id"
           " WHERE ctx_chunk_fts MATCH ?1 AND d.kind = 'session' AND coalesce(c.project, d.project) = ?2"
@@ -18483,13 +18503,20 @@ static void account_label_tagged(sqlite3 *db, const char *account, const char *p
   snprintf(out, cap, "%s", base);
   const char *colon = strchr(account, ':');
   if (!colon) return;
+  size_t plen = (size_t)(colon - account + 1);
+  char hi[128];
+  if (plen >= sizeof hi) return;
+  memcpy(hi, account, plen);
+  hi[plen - 1] = ';'; /* ':' + 1: upper bound for prefix range on ctx_usage_account */
+  hi[plen] = 0;
   sqlite3_stmt *q = NULL;
   if (sqlite3_prepare_v2(db, "SELECT count(*) OVER (), row_number() OVER (ORDER BY first, a) FROM (SELECT account AS a, min(at) AS first FROM ctx_usage"
-                             " WHERE substr(account, 1, ?2) = ?3 AND coalesce(plan, '') = coalesce(?4, '') GROUP BY account) ORDER BY a = ?1 DESC LIMIT 1",
+                             " WHERE account IS NOT NULL AND account >= ?2 AND account < ?3 AND coalesce(plan, '') = coalesce(?4, '')"
+                             " GROUP BY account) ORDER BY a = ?1 DESC LIMIT 1",
                          -1, &q, NULL) != SQLITE_OK) return;
   sqlite3_bind_text(q, 1, account, -1, SQLITE_STATIC);
-  sqlite3_bind_int(q, 2, (int)(colon - account + 1));
-  sqlite3_bind_text(q, 3, account, (int)(colon - account + 1), SQLITE_STATIC);
+  sqlite3_bind_text(q, 2, account, (int)plen, SQLITE_STATIC);
+  sqlite3_bind_text(q, 3, hi, (int)plen, SQLITE_STATIC);
   sqlite3_bind_text(q, 4, plan, -1, SQLITE_STATIC);
   if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) > 1) {
     size_t n = strlen(out);
