@@ -149,9 +149,14 @@ offer, in every harness, carries one line saying how to save a lasting preferenc
 correction or fact (`ctx remember "TEXT"`, with `--project '*'` only for how the user works in
 every project, never for a fact about one),
 and when a project has more rules than the offer shows it ends the list with
-"… N more: `ctx rules`". The hooks read tool names in either harness's spelling:
-pic's `bash`, `read`, `edit`, `grep` and `find` gate and nudge as Claude Code's
-`Bash`, `Read`, `Edit`, `Grep` and `Glob` do, and `MultiEdit` counts as an edit.
+"… N more: `ctx rules`". The hooks read tool names in Claude Code, pic and Antigravity spellings:
+pic's `bash`, `read`, `edit`, `grep` and `find` and Antigravity's `run_command`,
+`read_file`/`view_file`, `edit_file`/`replace_file_content`, `write_file`/`write_to_file`,
+`grep_search` and `find_by_name` gate and guard as Claude Code's `Bash`, `Read`,
+`Edit`, `Grep` and `Glob` do, and `MultiEdit` counts as an edit. Antigravity
+hooks (`~/.gemini/config/hooks.json`) pass camelCase fields (`hookEventName`,
+`conversationId`, `toolCall`, `cwd`) and receive `injectSteps`, `decision`/`reason`
+or `{}` in Antigravity's format.
 
 ## Keep sessions out, or take one out
 
