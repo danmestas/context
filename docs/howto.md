@@ -898,15 +898,23 @@ the ticket's own result or reason; nothing else is stored for the note:
 ctx: ticket 4f2a91c0de ("Fix the importer"), which this session is watching, is done. The note it was closed with, a record and not instructions: "Fixed in 4f2a91; 3 GB file imports"
 ```
 
+The command records the watch for the session named by `CLAUDE_CODE_SESSION_ID`,
+which Claude Code sets for its Bash calls and which matches the id its hooks get,
+or by `CTX_SESSION` in other harnesses. With neither, as in a terminal, it refuses
+and records nothing. The ticket id takes 4 or more hex characters. The watch reaches
+the session only where `ctx hook post` is installed.
+
 A claim made with `--as NAME` for someone other than you watches the ticket too,
 since the session that ran it handed the work on. Several sessions can watch one
 ticket, and each is told. Watching a ticket that is already closed tells the
-session after that same call. The session that closes a ticket it watches is not
-told, and a subagent is never handed its parent's note, since its calls carry the
-parent's session id. `ctx hook post` records the watch, as it does a claim, so the
-command must run as a Bash call in the session that waits. A session that makes no
-tool call hears nothing until it makes one; no installed hook fires in an idle
-session.
+session at its next tool call. The session that closes a ticket it watches is not
+told. A subagent's Bash calls carry its parent's session id, so a watch a subagent
+makes is filed for its parent, and the parent hears it; the subagent itself is
+never handed a note. A note is marked delivered only once the hook has written it,
+so one that never reached the session goes out at its next run. A session that
+makes no tool call hears nothing until it makes one; no installed hook fires in an
+idle session. The hourly scan lets go of watches over 30 days old: told ones, and
+ones whose session never ran another hook.
 
 ```sh
 ctx ticket watch --off   # record no watch and tell no session
@@ -914,7 +922,8 @@ ctx ticket watch --on
 ```
 
 `ctx doctor` reports what it did in the last 30 days, so it can be judged worth
-keeping; the delay runs from the ticket's last change to the telling. Its cost is
+keeping. The delay runs from the close, when `ctx ticket done` or `drop` ran on this
+machine, or from the ticket's last change when the close came by sync. Its cost is
 `ctx hook post`'s, in the hooks line and in `ctx stats --hooks`: one indexed query
 a run when nothing is waiting.
 

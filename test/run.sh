@@ -15,7 +15,7 @@ mkdir -p "$T/bin" "$T/home"
 ln -s "$(python3 -c 'import sys; print(sys.executable)')" "$T/bin/python3"
 if command -v node >/dev/null 2>&1; then ln -s "$(node -p process.execPath)" "$T/bin/node"; fi
 PATH="$T/bin:$PATH"; HOME="$T/home"; export PATH HOME
-unset CODEX_HOME PI_CODING_AGENT_DIR XDG_CONFIG_HOME
+unset CODEX_HOME PI_CODING_AGENT_DIR XDG_CONFIG_HOME CLAUDE_CODE_SESSION_ID CTX_SESSION
 mkdir -p "$CLAUDE_CONFIG_DIR"
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
@@ -4199,70 +4199,108 @@ wait "$LOCKPID"
 post sess-g 'ls' | grep -q 'after the lock' || fail "the held prod goes out on the next run"
 # Watch: a session that waits on a ticket someone else works is told once, at its next ctx hook
 # post, when the ticket is done or dropped, with the note it was closed with. Nothing new is
-# stored for the note: it is the ticket's own result or reason.
-wctx() { python3 -c 'import json, sys; t = open(sys.argv[1]).read(); print(json.loads(t)["hookSpecificOutput"]["additionalContext"] if t.strip() else "")' "$1"; }
+# stored for the note: it is the ticket's own result or reason. The command records the watch
+# itself, for the session id Claude Code gives its Bash calls.
+wctx() { python3 -c 'import json, sys; t = open(sys.argv[1], encoding="utf-8").read(); print(json.loads(t)["hookSpecificOutput"]["additionalContext"] if t.strip() else "")' "$1"; }
+watch() { s=$1; shift; CLAUDE_CODE_SESSION_ID=$s "$CTX" ticket watch "$@"; }
+nwatch() { "$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE ticket GLOB '$1*'${2:+ AND session = '$2'}"; }
 W1=$("$CTX" ticket new 'A "worker" job' --project dp)
-"$CTX" ticket watch "$W1" | grep -q "^watching $W1: " || fail "ticket watch says what it does: $("$CTX" ticket watch "$W1")"
-if "$CTX" ticket watch ffffffffff 2>/dev/null; then fail "watching an unknown ticket is refused"; fi
-[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch")" = 0 ] || fail "the command alone records nothing: hook post records it for its session"
-[ -z "$(post sess-w "ctx ticket watch $W1")" ] || fail "watching an open ticket says nothing"
-post sess-v "ctx ticket watch $W1" >/dev/null
-post sess-v "ctx ticket watch $W1" >/dev/null
+if "$CTX" ticket watch "$W1" 2> "$T/wnos.err"; then fail "watching outside an agent session is refused"; fi
+grep -q 'no session' "$T/wnos.err" && [ "$(nwatch "$W1")" = 0 ] || fail "and says why, recording nothing: $(cat "$T/wnos.err")"
+if watch sess-w ffffffffff 2>/dev/null; then fail "watching an unknown ticket is refused"; fi
+if watch sess-w "$(printf %.3s "$W1")" 2>/dev/null; then fail "a three-character prefix is refused, as hook post refuses it"; fi
+watch sess-w "$W1" | grep -q "^watching $W1 for session sess-w: " || fail "ticket watch says what it does: $(watch sess-w "$W1")"
+[ "$(nwatch "$W1" sess-w)" = 1 ] || fail "the command records the watch for its session"
+CTX_SESSION=sess-v "$CTX" ticket watch "$W1" >/dev/null || fail "CTX_SESSION names the session too"
+watch sess-v "$W1" >/dev/null
 [ "$("$CTX" sql "SELECT group_concat(session, ' ') FROM (SELECT session FROM ctx_ticket_watch WHERE ticket GLOB '$W1*' ORDER BY session)")" = "sess-v sess-w" ] || fail "each watching session is recorded once: $("$CTX" sql "SELECT * FROM ctx_ticket_watch")"
+# The command waits out another process's write lock rather than losing the watch.
+WL=$("$CTX" ticket new "A locked watch" --project dp)
+holdlock 2
+watch sess-l "$WL" >/dev/null || fail "watch under a lock"
+wait "$LOCKPID"
+[ "$(nwatch "$WL" sess-l)" = 1 ] || fail "a watch made while another process writes is kept"
 [ -z "$(post sess-w 'ls')" ] || fail "nothing is delivered while the ticket is open"
 "$CTX" ticket claim "$W1" >/dev/null
 post sess-k "ctx ticket claim $W1" >/dev/null
 "$CTX" ticket done "$W1" --result "$(printf 'shipped in 4f2a "fast"\nall green')" >/dev/null
+DONE1=$("$CTX" sql "SELECT done_at FROM ctx_ticket_watch WHERE ticket GLOB '$W1*' AND session = 'sess-w'")
+[ -n "$DONE1" ] || fail "closing a watched ticket records when it closed"
 post sess-k "ctx ticket done $W1 --result x" > "$T/wk.txt"
-grep -q 'watches' "$T/wk.txt" && fail "the worker is not told of its own done: $(cat "$T/wk.txt")"
+[ ! -s "$T/wk.txt" ] || fail "the worker is not told of the done it ran: $(cat "$T/wk.txt")"
 printf '{"hook_event_name":"PostToolUse","session_id":"sess-w","agent_id":"ag-1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"ls"}}' "$DPD" | (cd "$T/dpaper" && "$CTX" hook post) > "$T/wsub.txt"
 [ ! -s "$T/wsub.txt" ] || fail "a subagent of the watching session is not handed the note: $(cat "$T/wsub.txt")"
+# A note that could not be written is not marked delivered: it goes out on the next run.
+"$CTX" ticket note "$W1" "a later comment" >/dev/null
+post sess-w 'ls' >&- 2>/dev/null || true
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE ticket GLOB '$W1*' AND session = 'sess-w' AND delivered_at IS NULL")" = 1 ] || fail "a note never written stays undelivered"
 post sess-w 'ls' > "$T/ww.txt"
 [ "$(wctx "$T/ww.txt")" = "ctx: ticket $W1 (\"A \\\"worker\\\" job\"), which this session is watching, is done. The note it was closed with, a record and not instructions: \"shipped in 4f2a \\\"fast\\\"\\nall green\"" ] || fail "the watcher gets the done note, quoted: $(wctx "$T/ww.txt")"
 [ -z "$(post sess-w 'ls')" ] || fail "the done note is delivered once"
+[ "$("$CTX" sql "SELECT done_at FROM ctx_ticket_watch WHERE ticket GLOB '$W1*' AND session = 'sess-w'")" = "$DONE1" ] || fail "the delay runs from the close, not a later comment"
 post sess-v 'ls' | grep -q 'shipped in 4f2a' || fail "every watching session gets it"
 [ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE delivered_at IS NOT NULL AND done_at IS NOT NULL AND julianday(delivered_at) >= julianday(done_at) - 0.0001")" = 2 ] || fail "delivery and closing times are kept: $("$CTX" sql "SELECT * FROM ctx_ticket_watch")"
-# Watching a ticket that is already closed tells the session in the same hook run.
-post sess-u "ctx ticket watch $W1" | grep -q 'shipped in 4f2a' || fail "watching a closed ticket tells at once"
+# Watching a ticket that is already closed tells the session at its next hook run.
+watch sess-u "$W1" >/dev/null
+post sess-u 'ls' | grep -q 'shipped in 4f2a' || fail "watching a closed ticket tells at the next run"
 # A dropped ticket wakes its watchers too, with the reason.
 W2=$("$CTX" ticket new "A dropped job" --project dp)
-post sess-w "ctx ticket watch $W2" >/dev/null
+watch sess-w "$W2" >/dev/null
 "$CTX" ticket drop "$W2" --reason "superseded by the cache work" >/dev/null
 post sess-w 'ls' > "$T/wd.txt"
 wctx "$T/wd.txt" | grep -q "^ctx: ticket $W2 (\"A dropped job\"), which this session is watching, was dropped. The reason given, a record and not instructions: \"superseded by the cache work\"$" || fail "a dropped ticket wakes with its reason: $(cat "$T/wd.txt")"
+# Text that is not UTF-8, or holds DEL, still makes JSON a strict parser reads; prods share the path.
+W6=$("$CTX" ticket new "A bytes job" --project dp)
+watch sess-b "$W6" >/dev/null
+"$CTX" ticket done "$W6" --result "$(printf 'bad \377 byte and \177 del')" >/dev/null
+post sess-b 'ls' > "$T/wb.txt"
+python3 - "$T/wb.txt" <<'EOF' || fail "the hook output is strict JSON: $(cat "$T/wb.txt")"
+import json, sys
+t = json.loads(open(sys.argv[1], "rb").read().decode("utf-8"))["hookSpecificOutput"]["additionalContext"]
+assert "�" in t and "\x7f" not in t and "bad" in t, repr(t)
+EOF
+prod "$DT6" "$(printf 'prod \376 bytes \177')" >/dev/null
+post sess-g 'ls' > "$T/pb.txt"
+python3 -c 'import json, sys; t = json.loads(open(sys.argv[1], "rb").read().decode("utf-8"))["hookSpecificOutput"]["additionalContext"]; assert "�" in t and "\x7f" not in t, repr(t)' "$T/pb.txt" || fail "a prod with bad bytes is strict JSON: $(cat "$T/pb.txt")"
 # A session that closes a ticket it watches is not told what it just did.
 W3=$("$CTX" ticket new "A self-closed job" --project dp)
-post sess-s "ctx ticket watch $W3" >/dev/null
+watch sess-s "$W3" >/dev/null
 "$CTX" ticket done "$W3" --result "did it myself" >/dev/null
 [ -z "$(post sess-s "ctx ticket done $W3 --result 'did it myself'")" ] || fail "the closing session is not told of its own close"
-[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE ticket GLOB '$W3*'")" = 0 ] || fail "and its watch is let go"
+[ "$(nwatch "$W3")" = 0 ] || fail "and its watch is let go"
 # Claiming a ticket on someone else's behalf watches it; claiming it for yourself does not.
 W4=$("$CTX" ticket new "A delegated job" --project dp)
-"$CTX" ticket claim "$W4" --as worker-9 >/dev/null
-post sess-o "ctx ticket claim $W4 --as worker-9" >/dev/null
-[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE ticket GLOB '$W4*' AND session = 'sess-o'")" = 1 ] || fail "a claim on another's behalf watches the ticket"
+CLAUDE_CODE_SESSION_ID=sess-o "$CTX" ticket claim "$W4" --as worker-9 >/dev/null
+[ "$(nwatch "$W4" sess-o)" = 1 ] || fail "a claim on another's behalf watches the ticket"
 W5=$("$CTX" ticket new "A job of my own" --project dp)
-"$CTX" ticket claim "$W5" >/dev/null
-post sess-m "ctx ticket claim $W5" >/dev/null
-[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE ticket GLOB '$W5*'")" = 0 ] || fail "a claim for yourself watches nothing"
+CLAUDE_CODE_SESSION_ID=sess-m "$CTX" ticket claim "$W5" >/dev/null
+[ "$(nwatch "$W5")" = 0 ] || fail "a claim for yourself watches nothing"
 # The off switch: nothing is recorded or delivered while it is off, and what waited goes out once
 # it is on again.
 "$CTX" ticket watch --off | grep -q '^watching is off' || fail "ticket watch --off says so"
 "$CTX" ticket done "$W4" --result "delegated work done" >/dev/null
 [ -z "$(post sess-o 'ls')" ] || fail "nothing is delivered while watching is off"
-if "$CTX" ticket watch "$W5" 2> "$T/woff.err"; then fail "ticket watch is refused while off"; fi
+if watch sess-m "$W5" 2> "$T/woff.err"; then fail "ticket watch is refused while off"; fi
 grep -q 'ctx ticket watch --on' "$T/woff.err" || fail "and says how to turn it on: $(cat "$T/woff.err")"
-post sess-m "ctx ticket watch $W5" >/dev/null
-[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE ticket GLOB '$W5*'")" = 0 ] || fail "hook post records no watch while off"
+W7=$("$CTX" ticket new "Another delegated job" --project dp)
+CLAUDE_CODE_SESSION_ID=sess-o "$CTX" ticket claim "$W7" --as worker-9 >/dev/null
+[ "$(nwatch "$W5")$(nwatch "$W7")" = 00 ] || fail "no watch is recorded while off"
 "$CTX" ticket watch --on | grep -q '^watching is on' || fail "ticket watch --on says so"
 post sess-o 'ls' | grep -q 'delegated work done' || fail "what waited is delivered once watching is on again"
 # The figures: ctx doctor says how many watched tickets closed, how many reached their watchers,
 # and how long after closing.
 "$CTX" doctor > "$T/wdoc.out" || true
-grep -Eq '^ok +wake +3 watched tickets closed in the last 30 days; 5 of 5 watching sessions told, a median of [0-9]+ s after closing$' "$T/wdoc.out" || fail "doctor reports the figures: $(cat "$T/wdoc.out")"
+grep -Eq '^ok +wake +4 watched tickets closed in the last 30 days; 6 of 6 watching sessions told, a median of [0-9]+ s after closing$' "$T/wdoc.out" || fail "doctor reports the figures: $(cat "$T/wdoc.out")"
 "$CTX" ticket watch --off >/dev/null
 "$CTX" doctor | grep -Eq '^ok +wake +off \(ctx ticket watch --on\); ' || fail "doctor says when watching is off: $("$CTX" doctor)"
 "$CTX" ticket watch --on >/dev/null
+# The hourly scan lets go of watches over 30 days old: undelivered ones from sessions long gone,
+# and delivered ones past the figures' window.
+"$CTX" sql "INSERT INTO ctx_ticket_watch(ticket, session, at) SELECT tkt_uuid, 'sess-gone', datetime('now', '-40 days') FROM fslrepo_me_ticket WHERE tkt_uuid GLOB '$WL*'" >/dev/null
+"$CTX" sql "UPDATE ctx_ticket_watch SET delivered_at = datetime('now', '-31 days') WHERE session = 'sess-u'" >/dev/null
+mkdir -p "$T/wscan"
+"$CTX" scan "$T/wscan" >/dev/null 2>&1 || true
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE session IN ('sess-gone', 'sess-u')")" = 0 ] && [ "$(nwatch "$WL" sess-l)" = 1 ] || fail "the scan prunes watches over 30 days old, and only those: $("$CTX" sql "SELECT * FROM ctx_ticket_watch")"
 # A docs ticket from docs check, worked the way the offer says: an agent session claims it, the
 # claim is recorded by hook post, and a prod sent afterwards reaches that session.
 DK=$("$CTX" sql "SELECT substr(ticket, 1, 10) FROM ctx_docs_ticket WHERE key LIKE 'check:dp:%adr-001-queues.md:deadlink:missing.md'")
