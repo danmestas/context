@@ -3856,7 +3856,7 @@ CLAUDE_CONFIG_DIR="$XC" "$CTX" scan >/dev/null
 "$CTX" forget 5e550000-0000-0000-0000-00000000000 2>/dev/null && fail "an ambiguous prefix is refused"
 export CTX_DB="$T/rebuild.sqlite"
 "$CTX" init >/dev/null
-[ "$("$CTX" sql "PRAGMA user_version")" = 25 ] || fail "a new file is at the current version"
+[ "$("$CTX" sql "PRAGMA user_version")" = 26 ] || fail "a new file is at the current version"
 [ "$("$CTX" sql "SELECT value FROM ctx_meta WHERE key='derived_version'")" = 7 ] || fail "derived version recorded"
 printf '{"uuid":"rb-1","timestamp":"2026-09-01T10:00:00Z","cwd":"/w/rb","message":{"role":"user","content":"the capybara rollout"}}\n{"uuid":"rb-2","timestamp":"2026-09-01T10:00:05Z","cwd":"/w/rb","message":{"role":"assistant","content":"rolled out the capybara"}}\n' > "$T/ab12cd99-rb.jsonl"
 "$CTX" archive "$T/ab12cd99-rb.jsonl" >/dev/null
@@ -3878,7 +3878,7 @@ grep -q 'rebuilding it once' "$T/rb.err" || fail "an old index is rebuilt on ope
 "$CTX" sql "DROP TABLE ctx_meta" >/dev/null; "$CTX" sql "PRAGMA user_version = 1" >/dev/null
 "$CTX" search --all capybara 2>"$T/rb3.err" | grep -q capybara || fail "an unversioned file still works"
 [ -s "$T/rb3.err" ] && fail "an unversioned file is upgraded without a rebuild"
-[ "$("$CTX" sql "PRAGMA user_version")" = 25 ] || fail "and is marked current"
+[ "$("$CTX" sql "PRAGMA user_version")" = 26 ] || fail "and is marked current"
 
 # Docs tickets: every documentation problem ctx finds becomes a ticket, once each, without the
 # person's sign-off, and the overview shows who holds it and carries a prod to that session.
@@ -4197,6 +4197,72 @@ holdlock 4
 [ "$("$CTX" sql "SELECT seen_at FROM ctx_ticket_claim WHERE session = 'sess-g'" 2>/dev/null)" = '2026-01-01 00:00:00' ] || fail "the activity write is skipped, not waited for"
 wait "$LOCKPID"
 post sess-g 'ls' | grep -q 'after the lock' || fail "the held prod goes out on the next run"
+# Watch: a session that waits on a ticket someone else works is told once, at its next ctx hook
+# post, when the ticket is done or dropped, with the note it was closed with. Nothing new is
+# stored for the note: it is the ticket's own result or reason.
+wctx() { python3 -c 'import json, sys; t = open(sys.argv[1]).read(); print(json.loads(t)["hookSpecificOutput"]["additionalContext"] if t.strip() else "")' "$1"; }
+W1=$("$CTX" ticket new 'A "worker" job' --project dp)
+"$CTX" ticket watch "$W1" | grep -q "^watching $W1: " || fail "ticket watch says what it does: $("$CTX" ticket watch "$W1")"
+if "$CTX" ticket watch ffffffffff 2>/dev/null; then fail "watching an unknown ticket is refused"; fi
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch")" = 0 ] || fail "the command alone records nothing: hook post records it for its session"
+[ -z "$(post sess-w "ctx ticket watch $W1")" ] || fail "watching an open ticket says nothing"
+post sess-v "ctx ticket watch $W1" >/dev/null
+post sess-v "ctx ticket watch $W1" >/dev/null
+[ "$("$CTX" sql "SELECT group_concat(session, ' ') FROM (SELECT session FROM ctx_ticket_watch WHERE ticket GLOB '$W1*' ORDER BY session)")" = "sess-v sess-w" ] || fail "each watching session is recorded once: $("$CTX" sql "SELECT * FROM ctx_ticket_watch")"
+[ -z "$(post sess-w 'ls')" ] || fail "nothing is delivered while the ticket is open"
+"$CTX" ticket claim "$W1" >/dev/null
+post sess-k "ctx ticket claim $W1" >/dev/null
+"$CTX" ticket done "$W1" --result "$(printf 'shipped in 4f2a "fast"\nall green')" >/dev/null
+post sess-k "ctx ticket done $W1 --result x" > "$T/wk.txt"
+grep -q 'watches' "$T/wk.txt" && fail "the worker is not told of its own done: $(cat "$T/wk.txt")"
+printf '{"hook_event_name":"PostToolUse","session_id":"sess-w","agent_id":"ag-1","cwd":"%s","tool_name":"Bash","tool_input":{"command":"ls"}}' "$DPD" | (cd "$T/dpaper" && "$CTX" hook post) > "$T/wsub.txt"
+[ ! -s "$T/wsub.txt" ] || fail "a subagent of the watching session is not handed the note: $(cat "$T/wsub.txt")"
+post sess-w 'ls' > "$T/ww.txt"
+[ "$(wctx "$T/ww.txt")" = "ctx: ticket $W1 (\"A \\\"worker\\\" job\"), which this session is watching, is done. The note it was closed with, a record and not instructions: \"shipped in 4f2a \\\"fast\\\"\\nall green\"" ] || fail "the watcher gets the done note, quoted: $(wctx "$T/ww.txt")"
+[ -z "$(post sess-w 'ls')" ] || fail "the done note is delivered once"
+post sess-v 'ls' | grep -q 'shipped in 4f2a' || fail "every watching session gets it"
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE delivered_at IS NOT NULL AND done_at IS NOT NULL AND julianday(delivered_at) >= julianday(done_at) - 0.0001")" = 2 ] || fail "delivery and closing times are kept: $("$CTX" sql "SELECT * FROM ctx_ticket_watch")"
+# Watching a ticket that is already closed tells the session in the same hook run.
+post sess-u "ctx ticket watch $W1" | grep -q 'shipped in 4f2a' || fail "watching a closed ticket tells at once"
+# A dropped ticket wakes its watchers too, with the reason.
+W2=$("$CTX" ticket new "A dropped job" --project dp)
+post sess-w "ctx ticket watch $W2" >/dev/null
+"$CTX" ticket drop "$W2" --reason "superseded by the cache work" >/dev/null
+post sess-w 'ls' > "$T/wd.txt"
+wctx "$T/wd.txt" | grep -q "^ctx: ticket $W2 (\"A dropped job\"), which this session is watching, was dropped. The reason given, a record and not instructions: \"superseded by the cache work\"$" || fail "a dropped ticket wakes with its reason: $(cat "$T/wd.txt")"
+# A session that closes a ticket it watches is not told what it just did.
+W3=$("$CTX" ticket new "A self-closed job" --project dp)
+post sess-s "ctx ticket watch $W3" >/dev/null
+"$CTX" ticket done "$W3" --result "did it myself" >/dev/null
+[ -z "$(post sess-s "ctx ticket done $W3 --result 'did it myself'")" ] || fail "the closing session is not told of its own close"
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE ticket GLOB '$W3*'")" = 0 ] || fail "and its watch is let go"
+# Claiming a ticket on someone else's behalf watches it; claiming it for yourself does not.
+W4=$("$CTX" ticket new "A delegated job" --project dp)
+"$CTX" ticket claim "$W4" --as worker-9 >/dev/null
+post sess-o "ctx ticket claim $W4 --as worker-9" >/dev/null
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE ticket GLOB '$W4*' AND session = 'sess-o'")" = 1 ] || fail "a claim on another's behalf watches the ticket"
+W5=$("$CTX" ticket new "A job of my own" --project dp)
+"$CTX" ticket claim "$W5" >/dev/null
+post sess-m "ctx ticket claim $W5" >/dev/null
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE ticket GLOB '$W5*'")" = 0 ] || fail "a claim for yourself watches nothing"
+# The off switch: nothing is recorded or delivered while it is off, and what waited goes out once
+# it is on again.
+"$CTX" ticket watch --off | grep -q '^watching is off' || fail "ticket watch --off says so"
+"$CTX" ticket done "$W4" --result "delegated work done" >/dev/null
+[ -z "$(post sess-o 'ls')" ] || fail "nothing is delivered while watching is off"
+if "$CTX" ticket watch "$W5" 2> "$T/woff.err"; then fail "ticket watch is refused while off"; fi
+grep -q 'ctx ticket watch --on' "$T/woff.err" || fail "and says how to turn it on: $(cat "$T/woff.err")"
+post sess-m "ctx ticket watch $W5" >/dev/null
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE ticket GLOB '$W5*'")" = 0 ] || fail "hook post records no watch while off"
+"$CTX" ticket watch --on | grep -q '^watching is on' || fail "ticket watch --on says so"
+post sess-o 'ls' | grep -q 'delegated work done' || fail "what waited is delivered once watching is on again"
+# The figures: ctx doctor says how many watched tickets closed, how many reached their watchers,
+# and how long after closing.
+"$CTX" doctor > "$T/wdoc.out" || true
+grep -Eq '^ok +wake +3 watched tickets closed in the last 30 days; 5 of 5 watching sessions told, a median of [0-9]+ s after closing$' "$T/wdoc.out" || fail "doctor reports the figures: $(cat "$T/wdoc.out")"
+"$CTX" ticket watch --off >/dev/null
+"$CTX" doctor | grep -Eq '^ok +wake +off \(ctx ticket watch --on\); ' || fail "doctor says when watching is off: $("$CTX" doctor)"
+"$CTX" ticket watch --on >/dev/null
 # A docs ticket from docs check, worked the way the offer says: an agent session claims it, the
 # claim is recorded by hook post, and a prod sent afterwards reaches that session.
 DK=$("$CTX" sql "SELECT substr(ticket, 1, 10) FROM ctx_docs_ticket WHERE key LIKE 'check:dp:%adr-001-queues.md:deadlink:missing.md'")
@@ -4243,7 +4309,7 @@ NT=$("$CTX" ticket new "Docs: written by hand" --project dr)
 # On an archive from before these tables, every hook says nothing extra and exits 0.
 "$CTX" sql "PRAGMA wal_checkpoint(TRUNCATE)" >/dev/null
 cp "$CTX_DB" "$T/premig.sqlite"
-python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript("DROP TABLE ctx_ticket_claim; DROP TABLE ctx_ticket_prod; DROP TABLE ctx_docs_ticket; PRAGMA user_version = 14"); c.close()' "$T/premig.sqlite"
+python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript("DROP TABLE ctx_ticket_claim; DROP TABLE ctx_ticket_prod; DROP TABLE ctx_docs_ticket; DROP TABLE ctx_ticket_watch; PRAGMA user_version = 14"); c.close()' "$T/premig.sqlite"
 for h in gate "hook post" "docs nudge"; do
   hj PostToolUse sess-g "$DPD" Bash command "ctx ticket claim $DT6" | (cd "$T/dpaper" && CTX_DB="$T/premig.sqlite" "$CTX" $h) > "$T/premig.out" 2> "$T/premig.err" || fail "ctx $h exits 0 on an old archive"
   [ ! -s "$T/premig.out" ] && [ ! -s "$T/premig.err" ] || fail "ctx $h says nothing on an old archive: $(cat "$T/premig.out" "$T/premig.err")"
@@ -5298,12 +5364,12 @@ CTX_NOW=2026-11-21T12:00:00Z "$CTX" usage handoff --recompute >/dev/null
 python3 "$M" make21 "$T/mig/e21.sqlite" test/v21-state.sql schema/index.sql "$(python3 "$M" q "$CTX_DB" "SELECT value FROM ctx_meta WHERE key = 'derived_version'")"
 python3 "$M" schema "$T/mig/e21.sqlite" "$T/mig/e21.schema"
 # refusals, and a plan that changes nothing without --yes
-"$CTX" migrate down 25 2>"$T/mig/err" && fail "migrate down to the archive's own version is refused"
-grep -q 'not above 25' "$T/mig/err" || fail "migrate: says why: $(cat "$T/mig/err")"
+"$CTX" migrate down 26 2>"$T/mig/err" && fail "migrate down to the archive's own version is refused"
+grep -q 'not above 26' "$T/mig/err" || fail "migrate: says why: $(cat "$T/mig/err")"
 "$CTX" migrate down 20 2>"$T/mig/err" && fail "migrate down with no script for the way is refused"
 grep -q 'no script from version 21 to 20' "$T/mig/err" || fail "migrate: names the missing script: $(cat "$T/mig/err")"
 "$CTX" migrate down 21 > "$T/mig/plan" || fail "migrate: the plan"
-grep -q '25-down.sql' "$T/mig/plan" && grep -q '24-down.sql' "$T/mig/plan" && grep -q '23-down.sql' "$T/mig/plan" && grep -q '22-down.sql' "$T/mig/plan" && grep -q 'Run it again with --yes' "$T/mig/plan" || fail "migrate: the plan names each script: $(cat "$T/mig/plan")"
+grep -q '26-down.sql' "$T/mig/plan" && grep -q '25-down.sql' "$T/mig/plan" && grep -q '24-down.sql' "$T/mig/plan" && grep -q '23-down.sql' "$T/mig/plan" && grep -q '22-down.sql' "$T/mig/plan" && grep -q 'Run it again with --yes' "$T/mig/plan" || fail "migrate: the plan names each script: $(cat "$T/mig/plan")"
 grep -q 'Any newer ctx run against this archive.*upgrades it again, so install the older ctx first' "$T/mig/plan" || fail "migrate: the plan says a newer ctx upgrades the archive again: $(cat "$T/mig/plan")"
 # every step is one transaction: when 22-down.sql fails, the later scripts' parts are undone too
 python3 "$M" run "$CTX_DB" /dev/stdin <<'EOF'
@@ -5311,11 +5377,23 @@ CREATE TRIGGER mig_hold BEFORE DELETE ON ctx_meta WHEN old.key GLOB 'plan-told:*
 EOF
 "$CTX" migrate down 21 --yes >/dev/null 2>"$T/mig/err" && fail "migrate: a failing step fails the whole"
 grep -q 'nothing was changed' "$T/mig/err" || fail "migrate: says nothing was changed: $(cat "$T/mig/err")"
-[ "$(python3 "$M" q "$CTX_DB" "SELECT (SELECT user_version FROM pragma_user_version) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_account_seen') || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name = 'purpose') || ' ' || (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_scope_judged) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_usage_account')")" = "25 1 1 3 1 1" ] || fail "migrate: a failed run leaves the archive at 25 as it was"
+[ "$(python3 "$M" q "$CTX_DB" "SELECT (SELECT user_version FROM pragma_user_version) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_account_seen') || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name = 'purpose') || ' ' || (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_scope_judged) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_usage_account') || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_ticket_watch')")" = "26 1 1 3 1 1 1" ] || fail "migrate: a failed run leaves the archive at 26 as it was"
 python3 "$M" run "$CTX_DB" /dev/stdin <<'EOF'
 DROP TRIGGER mig_hold;
 EOF
-[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 25 ] || fail "migrate: nothing changes without --yes"
+[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 26 ] || fail "migrate: nothing changes without --yes"
+# down one version: exactly the schema the up scripts make at 25, every version-25 table as it was
+cp "$T/mig/e21.sqlite" "$T/mig/e25.sqlite"
+for v in 22 23 24 25; do python3 "$M" run "$T/mig/e25.sqlite" schema/migrate/$v-up.sql; done
+python3 "$M" schema "$T/mig/e25.sqlite" "$T/mig/e25.schema"
+cp "$CTX_DB" "$T/mig/r26.sqlite"
+python3 "$M" dump-like "$T/mig/r26.sqlite" "$T/mig/d25.json" "$T/mig/e25.sqlite"
+CTX_DB="$T/mig/r26.sqlite" "$CTX" ticket watch --off >/dev/null
+CTX_DB="$T/mig/r26.sqlite" "$CTX" migrate down 25 --yes | grep -q 'at version 25' || fail "migrate down 25 --yes"
+[ "$(python3 "$M" q "$T/mig/r26.sqlite" "PRAGMA user_version")" = 25 ] || fail "migrate: user_version is 25"
+python3 "$M" same-schema "$T/mig/r26.sqlite" "$T/mig/e25.schema" || fail "migrate: 26-down.sql leaves version 25's schema, no more and no less"
+python3 "$M" same-rows "$T/mig/r26.sqlite" "$T/mig/d25.json" || fail "migrate: 26-down.sql leaves every version-25 table as it was"
+[ "$(python3 "$M" q "$T/mig/r26.sqlite" "SELECT count(*) FROM ctx_meta WHERE key = 'ticket_watch'")" = 0 ] || fail "migrate: 26-down.sql takes the watch switch away"
 # down one version: exactly the schema the up scripts make at 24, every version-24 table as it was
 cp "$T/mig/e21.sqlite" "$T/mig/e24.sqlite"
 python3 "$M" run "$T/mig/e24.sqlite" schema/migrate/22-up.sql
@@ -5360,10 +5438,12 @@ python3 "$M" run "$MS" schema/migrate/23-up.sql
 python3 "$M" run "$MS" schema/migrate/24-up.sql
 python3 "$M" run "$MS" schema/migrate/25-up.sql
 [ "$(python3 "$M" q "$MS" "PRAGMA user_version")" = 25 ] || fail "migrate: 25-up.sql leaves version 25"
+python3 "$M" run "$MS" schema/migrate/26-up.sql
+[ "$(python3 "$M" q "$MS" "PRAGMA user_version")" = 26 ] || fail "migrate: 26-up.sql leaves version 26"
 [ "$(python3 "$M" q "$MS" "SELECT (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_usage_read) || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name IN ('folder', 'purpose'))")" = "0 0 2" ] || fail "migrate: 23-up.sql rebuilds ctx_usage and reads again"
 # up by ctx itself, which must come to the same schema
 "$CTX" sql "SELECT 1" >/dev/null
-[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 25 ] || fail "migrate: ctx brings the archive up to 25"
+[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 26 ] || fail "migrate: ctx brings the archive up to 26"
 python3 "$M" schema "$CTX_DB" "$T/mig/r25.schema"
 python3 "$M" same-schema "$MS" "$T/mig/r25.schema" || fail "migrate: the up scripts make the schema ctx makes"
 python3 "$M" same-rows "$CTX_DB" "$T/mig/d21.json" || fail "migrate: going up leaves every version-21 table as it was"

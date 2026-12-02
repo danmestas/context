@@ -267,6 +267,21 @@ CREATE TABLE IF NOT EXISTS ctx_ticket_prod(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS ctx_ticket_prod_open ON ctx_ticket_prod(delivered_at, ticket);
 
+-- Sessions waiting on a ticket someone else works: `ctx ticket watch ID`, or a claim made with
+-- --as for someone else, recorded by `ctx hook post` for the session that ran it. Once the ticket
+-- is Done or Dropped, that session's next hook post tells it once, with the ticket's own result
+-- or reason. done_at is the ticket's last change when it was told, so the figures can say how
+-- long after closing the news arrived.
+CREATE TABLE IF NOT EXISTS ctx_ticket_watch(
+  ticket       TEXT NOT NULL,       -- the full ticket uuid
+  session      TEXT NOT NULL,
+  at           TEXT NOT NULL,
+  done_at      TEXT,
+  delivered_at TEXT,
+  PRIMARY KEY (ticket, session)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ctx_ticket_watch_waiting ON ctx_ticket_watch(session) WHERE delivered_at IS NULL;
+
 -- What the automatic judge (`ctx rules auto CMD`) decided about a proposal on the person's
 -- behalf: serve leaves it open and offers it as a tentative rule; covered, setup and not
 -- reject it. undone = 1 once the person reversed it with `ctx rules undo N`; an undone
