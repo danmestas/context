@@ -4381,13 +4381,50 @@ I5=$("$CTX" rules --project acme | awk '/Acme invariant 5/ { print $1 }')
 "$CTX" rules --project acme | grep -q "^$IP  acme  Prefer short" || fail "an unmarked rule stays a rule"
 "$CTX" rules restore "$I5" >/dev/null
 "$CTX" invariants --project acme | grep -q 'Acme invariant 5' || fail "a restored invariant is listed again"
+# Every way back to active keeps the cap: a restore past it is refused and changes nothing, and a
+# retired rule must be restored before it is marked.
+"$CTX" rules retire "$I5" --reason "cap test" >/dev/null
+I5B=$("$CTX" remember "Acme invariant 5b" --project acme --invariant | cut -d' ' -f1)
+if "$CTX" rules restore "$I5" 2> "$T/inv.err"; then fail "restoring a sixth invariant is refused"; fi
+grep -q 'acme already has 5 invariants' "$T/inv.err" || fail "and says the cap: $(cat "$T/inv.err")"
+"$CTX" rules show "$I5" | grep -q '^status: retired' || fail "a refused restore leaves the rule retired"
+[ "$("$CTX" invariants --project acme | grep -c '^- ')" = 5 ] || fail "five stay active: $("$CTX" invariants --project acme)"
+"$CTX" rules retire "$IP" --reason "mark test" >/dev/null
+if "$CTX" rules mark "$IP" --invariant 2> "$T/inv.err"; then fail "a retired rule is not marked"; fi
+grep -q 'restore it first' "$T/inv.err" || fail "and says to restore it first: $(cat "$T/inv.err")"
+"$CTX" rules restore "$IP" >/dev/null
+# A plain rule retired and restored in an archive with no global instructions (this one has none).
+IPL=$("$CTX" remember "A plain rule to restore" --project gamma | cut -d' ' -f1)
+"$CTX" rules retire "$IPL" --reason "test" >/dev/null
+"$CTX" rules restore "$IPL" 2> "$T/inv.err" | grep -q "^$IPL restored" || fail "restore works with no global instructions: $(cat "$T/inv.err")"
+# One line of at most 240 bytes, so an invariant is always served whole.
+if "$CTX" remember "$(python3 -c 'print("x" * 241)')" --project beta --invariant 2> "$T/inv.err"; then fail "a long invariant is refused"; fi
+grep -q 'one line of at most 240 bytes' "$T/inv.err" || fail "and says the limit: $(cat "$T/inv.err")"
+if "$CTX" remember "$(printf 'first line\nsecond line')" --project beta --invariant 2>/dev/null; then fail "a multi-line invariant is refused"; fi
+ILONG=$("$CTX" remember "$(python3 -c 'print("y" * 300)')" --project beta | cut -d' ' -f1)
+if "$CTX" rules mark "$ILONG" --invariant 2> "$T/inv.err"; then fail "a long rule is not marked"; fi
+grep -q 'one line of at most 240 bytes' "$T/inv.err" || fail "and marking says the limit: $(cat "$T/inv.err")"
+IW="Whole: $(python3 -c 'print("z" * 225)')"
+"$CTX" remember "$IW" --project beta --invariant >/dev/null || fail "an invariant of 232 bytes is kept"
+"$CTX" invariants --project beta | grep -qF -- "- $IW (" || fail "and served whole, past the 200 bytes of a title: $("$CTX" invariants --project beta)"
 IGL=$("$CTX" remember "A rule for every project" --global | cut -d' ' -f1)
 if "$CTX" rules mark "$IGL" --invariant 2> "$T/inv.err"; then fail "a rule for every project cannot be an invariant"; fi
 if "$CTX" rules move "$I1" --project '*' 2> "$T/inv.err"; then fail "an invariant cannot move to every project"; fi
 grep -q 'invariant' "$T/inv.err" || fail "and says why: $(cat "$T/inv.err")"
+# Undoing the scope judge's move of a rule now an invariant would put it on '*': refused.
+"$CTX" sql "INSERT INTO ctx_project(root, project) VALUES ('$IA', 'acme'), ('$IB', 'beta')" >/dev/null
+ISJ=$("$CTX" remember "Moved here by the judge" --project beta --invariant | cut -d' ' -f1)
+"$CTX" sql "INSERT INTO ctx_scope_judged(key, rule_hash, decision, project, title, why, model, at) VALUES ('manual:$ISJ', 'h', 'project', 'beta', 't', 'w', 'm', datetime('now'))" >/dev/null
+SJ=$("$CTX" sql "SELECT id FROM ctx_scope_judged WHERE key = 'manual:$ISJ'")
+if "$CTX" rules undo "s$SJ" 2> "$T/inv.err"; then fail "undoing a move of what is now an invariant is refused"; fi
+grep -q "ctx rules mark $ISJ --no-invariant" "$T/inv.err" || fail "and says how to unmark it first: $(cat "$T/inv.err")"
+"$CTX" rules --project beta | grep -q "^$ISJ  beta invariant  Moved here" || fail "the invariant stays where it is"
+# Moving an invariant into a project at its cap is refused.
+if "$CTX" rules move "$ISJ" --project acme 2> "$T/inv.err"; then fail "a move past the cap is refused"; fi
+grep -q 'acme already has 5 invariants' "$T/inv.err" || fail "and says the cap: $(cat "$T/inv.err")"
 "$CTX" invariants --project beta | grep -q 'Never land' && fail "nothing leaked to beta"
 # A plain rule saying the same thing never collapses an invariant into itself.
-"$CTX" rules retire "$I5" --reason "room" >/dev/null
+"$CTX" rules retire "$I5B" --reason "room" >/dev/null
 "$CTX" remember "Keep the changelog current" --project acme >/dev/null
 IC=$("$CTX" remember "Keep the changelog current" --project acme --invariant | cut -d' ' -f1)
 "$CTX" rules collapse --dry-run | grep -q "would collapse manual:$IC " && fail "an invariant is never collapsed into a plain copy"
@@ -4416,23 +4453,64 @@ ictx "$T/inv.sub" | grep -q 'Beta keeps' && ! ictx "$T/inv.sub" | grep -q 'Never
 printf '{"hook_event_name":"SubagentStart","session_id":"sess-ig","cwd":"%s"}' "$IG" | (cd "$IG" && "$CTX" rules offer) > "$T/inv.sub"
 [ ! -s "$T/inv.sub" ] || fail "a subagent in a project with no invariants and no sessions is told nothing: $(cat "$T/inv.sub")"
 "$CTX" invariants --project acme >/dev/null
-# Each serving is recorded, by way and by session, with the time it added.
+# Each serving is recorded, by way and by session, with the time it added: a line beside the
+# archive, which the scan folds into ctx_invariant_served, so no hook writes the archive.
+iscan() { mkdir -p "$T/inv/scan"; "$CTX" scan "$T/inv/scan" >/dev/null 2>&1 || true; }
+[ -s "$CTX_DB.served" ] || fail "servings are written beside the archive"
+"$CTX" doctor > "$T/inv.doc0" || true
+grep -Eq '^ok +invariants +.* subagent [1-9]' "$T/inv.doc0" || fail "doctor counts servings not yet folded: $(cat "$T/inv.doc0")"
+iscan
+[ ! -s "$CTX_DB.served" ] || fail "the scan folds the servings in"
 [ "$("$CTX" sql "SELECT group_concat(via, ',') FROM (SELECT DISTINCT via FROM ctx_invariant_served ORDER BY via)")" = "brief,claim,session,show,subagent" ] || fail "every way is recorded: $("$CTX" sql "SELECT * FROM ctx_invariant_served")"
-[ "$("$CTX" sql "SELECT count(*) FROM ctx_invariant_served WHERE project = 'beta'")" = 4 ] || fail "beta's servings are beta's"
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_invariant_served WHERE project = 'beta'")" = 5 ] || fail "beta's servings are beta's"
 [ "$("$CTX" sql "SELECT count(*) FROM ctx_invariant_served WHERE us IS NULL OR us < 0 OR n < 1")" = 0 ] || fail "each serving has its count and its time"
 "$CTX" doctor > "$T/inv.doc" || true
 grep -Eq '^ok +invariants +[0-9]+ in 2 projects; served [0-9]+ times in the last 30 days to [0-9]+ sessions? \(ticket show [0-9]+, claim [0-9]+, brief [0-9]+, session start [0-9]+, subagent [0-9]+\), adding a median of [0-9.]+ ms, p95 [0-9.]+ ms$' "$T/inv.doc" || fail "doctor reports the figures: $(cat "$T/inv.doc")"
 # The off switch: nothing is served or recorded, and doctor says so.
 "$CTX" invariants --off | grep -q '^invariants are off' || fail "invariants --off says so"
+iscan
 NSERVED=$("$CTX" sql "SELECT count(*) FROM ctx_invariant_served")
 "$CTX" ticket show "$TA" | grep -q 'Never land' && fail "ticket show carries none while off"
 [ -z "$("$CTX" invariants --project acme 2> "$T/inv.err")" ] && grep -q 'ctx invariants --on' "$T/inv.err" || fail "ctx invariants prints none while off, and says how to turn them on: $(cat "$T/inv.err")"
 printf '{"hook_event_name":"SubagentStart","session_id":"sess-is","cwd":"%s"}' "$IA" | (cd "$IA" && "$CTX" rules offer) > "$T/inv.sub"
 grep -q 'Never land' "$T/inv.sub" && fail "a subagent is given none while off"
+iscan
 [ "$("$CTX" sql "SELECT count(*) FROM ctx_invariant_served")" = "$NSERVED" ] || fail "nothing is recorded while off"
 "$CTX" doctor | grep -Eq '^ok +invariants +off \(ctx invariants --on\); ' || fail "doctor says when invariants are off: $("$CTX" doctor)"
 "$CTX" invariants --on | grep -q '^invariants are on' || fail "invariants --on says so"
 "$CTX" ticket show "$TA" | grep -q 'Never land' || fail "served again once on"
+# While off, session start still lists them, as ordinary rules.
+"$CTX" invariants --off >/dev/null
+printf '{"hook_event_name":"SessionStart","source":"startup","session_id":"sess-io","cwd":"%s"}' "$IA" | (cd "$IA" && "$CTX" rules offer) > "$T/inv.ss"
+ictx "$T/inv.ss" | grep -q 'Never land without CI green' && ! ictx "$T/inv.ss" | grep -q '^Invariants for' || fail "off, they are ordinary rules at session start: $(cat "$T/inv.ss")"
+"$CTX" invariants --on >/dev/null
+# A hook never waits on the archive to record a serving: under a held write lock SubagentStart
+# answers at once, and the serving is still kept.
+python3 -c 'import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1]); c.execute("BEGIN IMMEDIATE"); c.execute("INSERT INTO ctx_meta(key, value) VALUES (?, 1)", ("inv-lock",)); time.sleep(3)' "$CTX_DB" &
+ILOCK=$!
+sleep 1
+s0=$(python3 -c 'import time; print(time.time())')
+printf '{"hook_event_name":"SubagentStart","session_id":"sess-lock","cwd":"%s"}' "$IA" | (cd "$IA" && "$CTX" rules offer) > "$T/inv.sub"
+s1=$(python3 -c 'import time; print(time.time())')
+wait "$ILOCK"
+grep -q 'Never land' "$T/inv.sub" || fail "the subagent is served under a lock"
+python3 -c 'import sys; sys.exit(0 if float(sys.argv[2]) - float(sys.argv[1]) < 0.15 else 1)' "$s0" "$s1" || fail "and the hook does not wait on the lock: $s0 $s1"
+grep -q ' sess-lock ' "$CTX_DB.served" || fail "the serving under the lock is kept: $(cat "$CTX_DB.served")"
+# Bytes that are not UTF-8, and DEL, never break a hook's JSON, in an invariant or any rule.
+"$CTX" remember "$(printf 'Bad byte \377 in an invariant, DEL \177 too')" --project gamma --invariant >/dev/null
+"$CTX" remember "$(printf 'Bad byte \376 in a plain rule')" --project gamma >/dev/null
+cat > "$T/inv-u8.py" <<'PY'
+import json, sys
+c = json.loads(open(sys.argv[1], encoding="utf-8").read())["hookSpecificOutput"]["additionalContext"]
+assert "Bad byte \ufffd in an invariant, DEL  too" in c, c
+assert "\x7f" not in c, c
+if sys.argv[2] == "SessionStart":
+    assert "Bad byte \ufffd in a plain rule" in c, c
+PY
+for ev in SessionStart SubagentStart; do
+  printf '{"hook_event_name":"%s","source":"startup","session_id":"sess-u8","cwd":"%s"}' "$ev" "$IG" | (cd "$IG" && "$CTX" rules offer) > "$T/inv.u8"
+  python3 "$T/inv-u8.py" "$T/inv.u8" "$ev" || fail "the hook's JSON parses with bad bytes ($ev): $(cat "$T/inv.u8")"
+done
 # The scan lets go of servings over 30 days old.
 "$CTX" sql "UPDATE ctx_invariant_served SET at = datetime('now', '-31 days') WHERE via = 'brief'" >/dev/null
 mkdir -p "$T/inv/scan"

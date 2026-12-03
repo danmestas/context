@@ -662,7 +662,7 @@ ctx remember "Never land without CI green" --project pi-c --invariant
 ctx rules mark KEY --invariant        # an existing rule from ctx remember becomes one
 ctx rules mark KEY --no-invariant     # and a plain rule again
 ctx invariants [--project P]          # the block to paste into a brief; nothing when there are none
-ctx invariants --off                  # give none anywhere and record nothing
+ctx invariants --off                  # no block anywhere; they stay ordinary rules
 ctx invariants --on
 ```
 
@@ -679,7 +679,9 @@ work on it. What it adds is where it is shown:
   gets them from its own session start. A worker in a harness with no such hook, Codex for
   one, gets them only from its brief and from `ticket show` and `claim`.
 
-The block reads:
+An invariant is one line of at most 240 bytes, so it is always given whole; a longer one,
+or one on several lines, is refused, by `ctx remember` and by `ctx rules mark` alike. Keep
+the detail in a plain rule. The block reads:
 
 ```
 Invariants for pi-c, which must hold in any work on it (`ctx invariants --project pi-c`):
@@ -690,23 +692,33 @@ Invariants for pi-c, which must hold in any work on it (`ctx invariants --projec
 An invariant belongs to one project and never reaches another. `--global` and `--project
 '*'` refuse it, `ctx rules move` will not send one to every project, and only a rule from
 `ctx remember` can be one, since a rule read from a file is imported again as it is.
-A project holds at most 5, so the list stays short enough to be read; the sixth is refused
-until one is retired. The checks that retire rules on their own leave invariants alone:
+`ctx rules undo sN`, which puts back a rule the automatic judge moved from every project,
+refuses one that has become an invariant since: unmark it first. A project holds at most 5,
+so the list stays short enough to be read. Every way to a sixth active one is refused until
+one is retired: a new invariant, `mark`, `restore` of a retired invariant and `move` into
+the project. A retired rule is restored before it is marked. The checks that retire rules on their own leave invariants alone:
 an identical plain copy does not collapse one, global instructions do not cover one (they
 never reach a ticket or a brief), and none joins a group offered as "Same rule in several
 projects".
 
 Each time ctx gives invariants out it records which way, the project, the session (from
 `CTX_SESSION`, `CLAUDE_CODE_SESSION_ID` or the hook) and the time finding them took, kept
-30 days. `ctx doctor` reports it in one line, so the feature can be judged worth keeping:
+30 days. The record is a line appended beside the archive (`ctx.sqlite.served`), so a hook
+never waits on the archive for it; the hourly scan moves the lines into the archive, and
+`ctx doctor` counts both. It reports them in one line, so the feature can be judged worth
+keeping:
 
 ```
 ok        invariants 4 in 2 projects; served 37 times in the last 30 days to 9 sessions (ticket show 12, claim 4, brief 3, session start 10, subagent 8), adding a median of 0.1 ms, p95 0.3 ms
 ```
 
 The time is ctx's own, from looking the invariants up to printing them; the hook's whole
-run, record included, is in `ctx stats --hooks` under `rules-offer`. Nothing counts
-violations caught: ctx cannot see one.
+run is in `ctx stats --hooks` under `rules-offer`. Nothing counts violations caught: ctx
+cannot see one.
+
+`ctx invariants --off` turns the feature off. Ticket show and claim, `ctx invariants` and
+`SubagentStart` then give no block, and nothing is recorded. The invariants are still rules,
+so session start lists them among the other rules of the project. `--on` brings the block back.
 
 This needs version 27 of the archive, which adds the two tables; `ctx migrate down 26`
 takes them away and leaves each invariant a plain rule of its own project. Going up again,

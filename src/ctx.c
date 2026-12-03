@@ -2126,9 +2126,38 @@ static void call_note(const char *harness, const char *session) {
 #define SQL_IS_AGY \
   "(json_extract(?1,'$.hookEventName') IS NOT NULL OR json_extract(?1,'$.conversationId') IS NOT NULL OR json_extract(?1,'$.toolCall') IS NOT NULL)"
 
-static int hook_say_context(sqlite3 *db, const char *event, const char *text, size_t len, const char *outcome, int agy) {
+/* The length of the valid UTF-8 sequence at p, which starts with a byte of 0x80 or more and has
+ * avail bytes; 0 when it is not one (a stray continuation, a short or overlong sequence, a
+ * surrogate, past U+10FFFF). A NUL ends a sequence too. */
+static int utf8_seq(const unsigned char *p, size_t avail) {
+  unsigned c = *p;
+  int len = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0, ok = len > 0 && (size_t)len <= avail;
+  for (int k = 1; ok && k < len; k++) ok = (p[k] & 0xC0) == 0x80;
+  if (ok && len == 3) ok = !(c == 0xE0 && p[1] < 0xA0) && !(c == 0xED && p[1] >= 0xA0); /* overlong, surrogate */
+  if (ok && len == 4) ok = !(c == 0xF0 && p[1] < 0x90) && !(c == 0xF4 && p[1] >= 0x90);
+  return ok ? len : 0;
+}
+
+static int hook_say_context(sqlite3 *db, const char *event, const char *text_in, size_t len_in, const char *outcome, int agy) {
   sqlite3_stmt *j = NULL;
   int ok = 0;
+  /* a rule or a title may hold any bytes: those that are not UTF-8 become U+FFFD, and DEL and
+   * control characters other than line breaks and tabs go, so the JSON always parses */
+  buf clean = {0};
+  for (size_t i = 0; i < len_in;) {
+    unsigned char c = (unsigned char)text_in[i];
+    int n = c < 0x80 ? 1 : utf8_seq((const unsigned char *)text_in + i, len_in - i);
+    if (c >= 0x80 && !n) {
+      buf_str(&clean, "\xef\xbf\xbd");
+      i++;
+      continue;
+    }
+    if (c >= 0x80 || c == '\n' || c == '\t' || (c >= 0x20 && c != 0x7f)) buf_add(&clean, text_in + i, (size_t)n);
+    i += (size_t)n;
+  }
+  buf_add(&clean, "", 1);
+  const char *text = clean.p;
+  size_t len = clean.n - 1;
   if (agy) {
     if (sqlite3_prepare_v2(db, "SELECT json_object('injectSteps', json_array(json_object('systemMessage', json_object('systemMessage', ?1))))",
                            -1, &j, NULL) == SQLITE_OK) {
@@ -2145,6 +2174,7 @@ static int hook_say_context(sqlite3 *db, const char *event, const char *text, si
       sqlite3_finalize(j);
     }
   }
+  free(clean.p);
   return ok;
 }
 
@@ -2597,6 +2627,9 @@ static void utc_day(long long day, char out[11]) {
 }
 
 static long long calls_ingest(sqlite3 *db, time_t now);
+static void served_fold(sqlite3 *db);
+static long served_load(const char *path, sqlite3_stmt *ins);
+#define SERVED_INSERT(table) "INSERT INTO " table "(at, via, project, session, n, us) VALUES (datetime(?1, 'unixepoch'), ?2, ?3, ?4, ?5, ?6)"
 #define CALL_CUT_SECS 600 /* a call with no end this long after it started was cut off: over every hook's budget */
 
 /* One day's calls from ctx_call, in the order the log had them, as Parquet rows. */
@@ -3146,6 +3179,7 @@ static void call_days(sqlite3 *db, time_t now, long long touched) {
 static void findings_run(sqlite3 *db) {
   time_t now = now_time();
   long long touched = calls_ingest(db, now);
+  served_fold(db);
   call_days(db, now, touched);
   call_fig last[64];
   size_t nlast = 0;
@@ -3387,11 +3421,23 @@ static void doctor_wake(sqlite3 *db, time_t now) {
 /* What invariants did in the last 30 days, as one doctor line, so they can be judged worth keeping:
  * how many there are, how often and to how many sessions they went out and which way, and the time
  * finding them added (median and p95). Nothing is said by an archive that never had one. */
-#define SERVED_RECENT " FROM ctx_invariant_served WHERE julianday(at) >= julianday(?1, 'unixepoch', '-30 days')"
+#define SERVED_RECENT " FROM temp.served WHERE julianday(at) >= julianday(?1, 'unixepoch', '-30 days')"
 static void doctor_invariants(sqlite3 *db, time_t now) {
   sqlite3_stmt *q = NULL;
   long off = 0, held = 0, projects = 0, served = 0, sessions = 0, by[5] = {0}, med = 0, p95 = 0;
-  if (!db || sqlite3_prepare_v2(db, "SELECT (SELECT count(*) FROM ctx_meta WHERE key = 'invariants' AND value = 'off'),"
+  /* what the scan folded, and the lines it has not folded yet */
+  if (!db || sqlite3_exec(db, "CREATE TEMP TABLE served AS SELECT at, via, project, session, n, us FROM ctx_invariant_served", NULL, NULL, NULL) != SQLITE_OK)
+    return;
+  if (sqlite3_prepare_v2(db, SERVED_INSERT("temp.served"), -1, &q, NULL) == SQLITE_OK) {
+    for (int f = 0; f < 2; f++) {
+      char *path = sidecar(f ? ".served.fold" : ".served");
+      served_load(path, q);
+      free(path);
+    }
+  }
+  sqlite3_finalize(q);
+  q = NULL;
+  if (sqlite3_prepare_v2(db, "SELECT (SELECT count(*) FROM ctx_meta WHERE key = 'invariants' AND value = 'off'),"
                                     " (SELECT count(*) || ' ' || count(DISTINCT d.project) FROM ctx_invariant i JOIN ctx_doc d ON d.kind = 'rule' AND d.name = i.key"
                                     "  WHERE d.status IS NULL),"
                                     " count(*), count(DISTINCT nullif(session, '')), coalesce(sum(via = 'show'), 0), coalesce(sum(via = 'claim'), 0),"
@@ -5117,7 +5163,10 @@ static long mono_us(void) {
 static int invariants_block(sqlite3 *db, const char *project, buf *out) {
   sqlite3_stmt *q = NULL;
   if (!project || !*project || !strcmp(project, "*")) return 0;
-  if (sqlite3_prepare_v2(db, "SELECT CASE WHEN d.name GLOB 'manual:*' THEN substr(d.name, 8) ELSE d.name END, d.title, count(*) OVER ()"
+  /* the whole text, never the title, which is cut at the first line and 200 bytes */
+  if (sqlite3_prepare_v2(db, "SELECT CASE WHEN d.name GLOB 'manual:*' THEN substr(d.name, 8) ELSE d.name END,"
+                             " trim(replace(replace(coalesce((SELECT c.body FROM ctx_chunk c WHERE c.doc_id = d.id AND c.seq = 0), d.title),"
+                             " char(13), ''), char(10), ' ')), count(*) OVER ()"
                              " FROM ctx_invariant i JOIN ctx_doc d ON d.kind = 'rule' AND d.name = i.key"
                              " WHERE d.status IS NULL AND d.project = ?1 AND" INVARIANTS_ON " ORDER BY d.title, d.name",
                          -1, &q, NULL) != SQLITE_OK) {
@@ -5138,19 +5187,67 @@ static int invariants_block(sqlite3 *db, const char *project, buf *out) {
 }
 
 /* Records that n invariants of project went out, which way, to which session, and the microseconds
- * finding them took. Best effort: a busy archive or one from before them records nothing. */
-static void invariants_served(sqlite3 *db, const char *via, const char *project, const char *session, int n, long us) {
-  sqlite3_stmt *q = NULL;
-  if (n > 0 && sqlite3_prepare_v2(db, "INSERT INTO ctx_invariant_served(at, via, project, session, n, us) VALUES (datetime('now'), ?1, ?2, ?3, ?4, ?5)",
-                                  -1, &q, NULL) == SQLITE_OK) {
-    sqlite3_bind_text(q, 1, via, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 2, project, -1, SQLITE_STATIC);
-    sqlite3_bind_text(q, 3, session ? session : "", -1, SQLITE_STATIC);
-    sqlite3_bind_int(q, 4, n);
-    sqlite3_bind_int64(q, 5, us < 0 ? 0 : us);
-    sqlite3_step(q);
+ * finding them took, as one line appended beside the archive: a hook never waits on the archive
+ * for it. The scan folds the lines into ctx_invariant_served (served_fold). Best effort. */
+static void invariants_served(const char *via, const char *project, const char *session, int n, long us) {
+  if (n <= 0) return;
+  char who[64], proj[200], line[400];
+  snprintf(who, sizeof who, "%s", session && *session ? session : "-");
+  snprintf(proj, sizeof proj, "%s", project);
+  for (char *c = who; *c; c++) if ((unsigned char)*c <= ' ') *c = '_';
+  for (char *c = proj; *c; c++) if ((unsigned char)*c < ' ') *c = '_';
+  int len = snprintf(line, sizeof line, "%lld %s %ld %d %s %s\n", (long long)time(NULL), via, us < 0 ? 0 : us, n, who, proj);
+  if (len <= 0 || (size_t)len >= sizeof line) return;
+  char *path = sidecar(".served");
+  int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  free(path);
+  if (fd < 0) return;
+  if (write(fd, line, (size_t)len) < 0) {} /* a record that cannot be written is not worth failing a hook for */
+  close(fd);
+}
+
+/* Inserts each serving line of the file at path with ins: (at, via, project, session, n, us). */
+static long served_load(const char *path, sqlite3_stmt *ins) {
+  FILE *f = fopen(path, "r");
+  if (!f) return 0;
+  char line[512];
+  long rows = 0;
+  while (fgets(line, sizeof line, f)) {
+    long long at;
+    long us;
+    int n, off = 0;
+    char via[16], who[64];
+    line[strcspn(line, "\n")] = 0;
+    if (sscanf(line, "%lld %15s %ld %d %63s %n", &at, via, &us, &n, who, &off) < 5 || !off) continue;
+    sqlite3_bind_int64(ins, 1, at);
+    sqlite3_bind_text(ins, 2, via, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(ins, 3, line + off, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(ins, 4, strcmp(who, "-") ? who : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(ins, 5, n);
+    sqlite3_bind_int64(ins, 6, us);
+    if (sqlite3_step(ins) == SQLITE_DONE) rows++;
+    sqlite3_reset(ins);
   }
-  sqlite3_finalize(q);
+  fclose(f);
+  return rows;
+}
+
+/* The scan's fold: the serving lines move into ctx_invariant_served. The file is renamed first, so
+ * a hook appending meanwhile starts a new one; a fold cut short is finished by the next scan. */
+static void served_fold(sqlite3 *db) {
+  char *path = sidecar(".served"), *fold = sidecar(".served.fold");
+  struct stat st;
+  for (int pass = 0; pass < 2; pass++) {
+    if (stat(fold, &st) != 0 && rename(path, fold) != 0) break;
+    db_exec(db, "BEGIN IMMEDIATE");
+    sqlite3_stmt *ins = db_prepare(db, SERVED_INSERT("ctx_invariant_served"));
+    served_load(fold, ins);
+    sqlite3_finalize(ins);
+    db_exec(db, "COMMIT");
+    unlink(fold);
+  }
+  free(path);
+  free(fold);
 }
 
 static const char *watch_session(void);
@@ -5164,7 +5261,7 @@ static int invariants_print(sqlite3 *db, const char *via, const char *project, i
   long us = mono_us() - t0;
   if (n) printf("%s%.*s\n", blank ? "\n" : "", (int)b.n, b.p);
   const char *session = watch_session();
-  invariants_served(db, via, project, session ? session : "", n, us);
+  invariants_served(via, project, session, n, us);
   free(b.p);
   return n;
 }
@@ -10737,6 +10834,8 @@ static int rule_resave_kind(sqlite3 *db, const char *key, const char *project, c
   rule_field(text, "status", was_status, cap);
   rule_field(text, "by", was_by, cap);
   rule_field(text, "reason", was_reason, cap);
+  if (!strcmp(kind_to ? kind_to : kind, "invariant") && !strcmp(project ? project : (const char *)sqlite3_column_text(q, 0), "*"))
+    die("%s is an invariant, which holds for one project, so it cannot be for every project", key);
   rule_t r = {.key = key, .project = project ? project : (const char *)sqlite3_column_text(q, 0), .source = src, .origin = origin, .until = until,
               .kind = kind_to ? kind_to : kind, .written = written, .agent = agent, .status = set_status ? status : was_status, .by = set_status ? by : was_by,
               .reason = set_status ? reason : was_reason, .body = rule_body(text)};
@@ -11261,6 +11360,31 @@ static int project_named(sqlite3 *db, const char *text, char *out, size_t cap) {
   return found;
 }
 
+/* Dies unless body is one line of at most INVARIANT_MAX bytes, leading and trailing space aside,
+ * so that every invariant is served whole. */
+#define INVARIANT_MAX 240
+static void invariant_text_ok(const char *body) {
+  while (isspace((unsigned char)*body)) body++;
+  size_t n = strlen(body);
+  while (n && isspace((unsigned char)body[n - 1])) n--;
+  if (n > INVARIANT_MAX || memchr(body, '\n', n))
+    die("an invariant is one line of at most %d bytes, so it is always served whole; this one is %zu bytes%s."
+        " Shorten it, or keep it as a plain rule", INVARIANT_MAX, n, memchr(body, '\n', n) ? " on several lines" : "");
+}
+
+/* Whether the rule's own technote says it is an invariant, whatever project it is on and
+ * whatever the index says. */
+static int rule_is_invariant(sqlite3 *db, const char *key) {
+  open_private(db);
+  db_exec(db, "SELECT fsl_use('repo:me')");
+  sqlite3_stmt *q = db_prepare(db, "SELECT CAST(fsl_technote(technote) AS TEXT) FROM ctx_rule WHERE key = ?1");
+  sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+  char kind[24] = "";
+  if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0)) rule_field((const char *)sqlite3_column_text(q, 0), "kind", kind, sizeof kind);
+  sqlite3_finalize(q);
+  return !strcmp(kind, "invariant");
+}
+
 /* Dies unless project can take one more invariant: one of its own, below the cap. key, when given,
  * is the rule about to become one, so it is not counted against itself. */
 static void invariant_room(sqlite3 *db, const char *project, const char *key) {
@@ -11329,7 +11453,10 @@ static int cmd_remember(int argc, char **argv) {
   open_private(db);
   db_exec(db, "SELECT fsl_use('repo:me')");
   db_exec(db, "BEGIN IMMEDIATE");
-  if (invariant) invariant_room(db, proj, NULL);
+  if (invariant) {
+    invariant_text_ok(clean.p);
+    invariant_room(db, proj, NULL);
+  }
   rule_new(db, clean.p, proj, origin, until, invariant ? "invariant" : NULL, key);
   db_exec(db, "COMMIT");
   rules_index(db);
@@ -11535,7 +11662,7 @@ static int rules_offer(void) {
     }
     if (sub.n && hook_say_context(db, "SubagentStart", sub.p, sub.n, "offered", 0)) {
       if (sessions) noted_mark(session, 0); /* told: ctx gate leaves this session alone */
-      invariants_served(db, "subagent", project, session, ninv, inv_us);
+      invariants_served("subagent", project, session, ninv, inv_us);
     }
     free(sub.p);
     free(inv.p);
@@ -11753,7 +11880,7 @@ static int rules_offer(void) {
       }
       if (review_now) sqlite3_exec(rw, "INSERT OR REPLACE INTO ctx_meta(key, value) VALUES ('review_offered', date('now'))", NULL, NULL, NULL);
     }
-    if (hook_say_context(db, "SessionStart", all.p, all.n, "offered", hook_is_agy)) invariants_served(db, "session", project, session, ninv, inv_us);
+    if (hook_say_context(db, "SessionStart", all.p, all.n, "offered", hook_is_agy)) invariants_served("session", project, session, ninv, inv_us);
     free(all.p);
   }
   free(inv.p);
@@ -12490,11 +12617,8 @@ static void quote_field(buf *out, const char *s) {
     } else if (c < 0x80) {
       buf_add(out, (const char *)p++, 1);
     } else {
-      int len = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0, ok = len > 0;
-      for (int k = 1; ok && k < len; k++) ok = (p[k] & 0xC0) == 0x80;
-      if (ok && len == 3) ok = !(c == 0xE0 && p[1] < 0xA0) && !(c == 0xED && p[1] >= 0xA0); /* overlong, surrogate */
-      if (ok && len == 4) ok = !(c == 0xF0 && p[1] < 0x90) && !(c == 0xF4 && p[1] >= 0x90);
-      if (!ok) {
+      int len = utf8_seq(p, 4); /* the string's NUL ends a short sequence */
+      if (!len) {
         buf_str(out, "\xef\xbf\xbd");
         p++;
       } else {
@@ -17456,6 +17580,9 @@ static int scope_undo(sqlite3 *db, const char *arg) {
   if (!project && strcmp((const char *)sqlite3_column_text(q, 1), "retired"))
     die("rule %s is no longer retired; there is nothing to undo", rule_short(key));
   sqlite3_finalize(q);
+  if (project && rule_is_invariant(db, key)) /* an invariant never sits on '*' */
+    die("rule %s is now an invariant of %s, which holds for one project; to put it back for every project, first run: ctx rules mark %s --no-invariant",
+        rule_short(key), to, rule_short(key));
   int ok = project ? rule_resave(db, key, "*", 0, NULL, NULL, NULL) : rule_set_status(db, key, NULL, NULL, prior);
   if (!ok) die("rule %s is gone", rule_short(key));
   q = db_prepare(db, "UPDATE ctx_scope_judged SET undone = 1 WHERE id = ?1");
@@ -17557,7 +17684,12 @@ static int rules_redundant(sqlite3 *db, int argc, char **argv) {
     if (strcmp(status, "retired") && strcmp(status, "replaced")) die("%s is not retired", argv[1]);
     if (!strcmp(reason, RULE_FILE_GONE)) die("%s was retired because its file was removed; put the file back and the next import brings it back", argv[1]);
     snprintf(was, sizeof was, "%s%s%s", status, *reason ? ": " : "", reason);
-    char *rh = rule_text_hash(rule_body(text)), *gh = rule_globals_hash(db, key);
+    char *rh = rule_text_hash(rule_body(text)), *gh = rule_globals_hash(db, key), kind[24], *project = NULL;
+    rule_field(text, "kind", kind, sizeof kind);
+    sqlite3_finalize(q);
+    q = db_prepare(db, "SELECT project FROM ctx_doc WHERE kind = 'rule' AND name = ?1");
+    sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) project = dup_text(sqlite3_column_text(q, 0));
     sqlite3_finalize(q);
     static const char *const steps[] = {
         "UPDATE ctx_rule_collapse SET undone = 1 WHERE key = ?1",
@@ -17565,6 +17697,8 @@ static int rules_redundant(sqlite3 *db, int argc, char **argv) {
         /* while both texts stay as they are, neither check retires it again */
         "INSERT INTO ctx_rule_restore(key, rule_hash, global_hash, was, at) VALUES (?1, ?2, ?3, ?4, datetime('now'))", NULL};
     db_exec(db, "BEGIN IMMEDIATE");
+    if (!strcmp(kind, "invariant") && project) invariant_room(db, project, key); /* back to active, so within the cap */
+    free(project);
     rule_set_status(db, key, NULL, NULL, "restored");
     for (int i = 0; steps[i]; i++) {
       q = db_prepare(db, steps[i]);
@@ -17691,9 +17825,15 @@ static int cmd_rules(int argc, char **argv) {
     char *key = rule_resolve(db, argv[1]), *project = NULL;
     if (!key) die("no rule %s", argv[1]);
     if (strncmp(key, "manual:", 7)) die("%s is read from %s, which would mark it again on every import; only a rule from ctx remember can be an invariant", argv[1], key);
-    sqlite3_stmt *q = db_prepare(db, "SELECT project FROM ctx_doc WHERE kind = 'rule' AND name = ?1");
+    sqlite3_stmt *q = db_prepare(db, "SELECT d.project, coalesce(d.status, ''), coalesce(c.body, '') FROM ctx_doc d"
+                                     " LEFT JOIN ctx_chunk c ON c.doc_id = d.id AND c.seq = 0 WHERE d.kind = 'rule' AND d.name = ?1");
     sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
-    if (sqlite3_step(q) == SQLITE_ROW) project = dup_text(sqlite3_column_text(q, 0));
+    if (sqlite3_step(q) == SQLITE_ROW) {
+      project = dup_text(sqlite3_column_text(q, 0));
+      if (on && *sqlite3_column_text(q, 1)) /* restore keeps the cap; marking a retired rule would go round it */
+        die("%s is %s; restore it first (ctx rules restore %s), then mark it", argv[1], sqlite3_column_text(q, 1), argv[1]);
+      if (on) invariant_text_ok((const char *)sqlite3_column_text(q, 2));
+    }
     sqlite3_finalize(q);
     if (!project) die("no rule %s", argv[1]);
     open_private(db);
@@ -17724,10 +17864,7 @@ static int cmd_rules(int argc, char **argv) {
     sqlite3_finalize(q);
     if (!from) die("no rule %s", argv[1]);
     if (!strcmp(from, to)) die("%s is already for %s", argv[1], !strcmp(to, "*") ? "every project" : to);
-    q = db_prepare(db, "SELECT " IS_INVARIANT("?1"));
-    sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
-    int invariant = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
-    sqlite3_finalize(q);
+    int invariant = rule_is_invariant(db, key);
     if (invariant && !strcmp(to, "*"))
       die("%s is an invariant of %s, and an invariant holds for one project; to make it a rule for every project, first run: ctx rules mark %s --no-invariant",
           argv[1], from, argv[1]);
