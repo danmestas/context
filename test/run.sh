@@ -5968,6 +5968,17 @@ CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
 mk "$RV/-w-rv/rv-5/subagents/agent-s7.jsonl" s7 /w/rv '[["Review the lock", [["text", "Findings below.\n\n```\nreview: rv abc123 round 1 REQUEST_CHANGES\nfinding: blocking src/a.c:1 race | two writers\n```"]]]]'
 CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
 [ "$(rsql "SELECT verdict || ':' || form || ':' || blocking FROM ctx_review WHERE session = 'agent-s7'")" = "$RVR:full:1" ] || fail "review: lines in a code block: $(rsql "SELECT * FROM ctx_review WHERE session = 'agent-s7'")"
+# but a quoted line is never read, a fenced review line that the report's own verdict contradicts
+# is an example, fenced review lines that disagree give none, and only the chosen review line's
+# findings count
+mk "$RV/-w-rv/rv-5/subagents/agent-q1.jsonl" q1 /w/rv '[["Review the docs", [["text", "Verdict: APPROVE\n\nThe docs example reads:\n\n```\nreview: ctx 15ccfab9a441 round 1 REQUEST_CHANGES\n```"]]]]'
+mk "$RV/-w-rv/rv-5/subagents/agent-q2.jsonl" q2 /w/rv '[["Review the fix", [["text", "Last round said:\n\n> review: fx abc123 round 1 REQUEST_CHANGES\n> finding: blocking src/a.c:1 race | two writers\n\nreview: fx abc124 round 2 APPROVE"]]]]'
+mk "$RV/-w-rv/rv-5/subagents/agent-q3.jsonl" q3 /w/rv '[["Review the fix", [["text", "REQUEST_CHANGES\n\n```\nreview: fx abc124 round 2 REQUEST_CHANGES\nfinding: blocking src/b.c:2 leak | the handle leaks\n```\n\nFor reference, round 1:\n\n```\nreview: fx abc123 round 1 REQUEST_CHANGES\nfinding: blocking src/a.c:1 race | two writers\n```"]]]]'
+mk "$RV/-w-rv/rv-5/subagents/agent-q4.jsonl" q4 /w/rv '[["Review the fix", [["text", "REQUEST_CHANGES\n\n```\nreview: fx abc124 round 2 REQUEST_CHANGES\nfinding: blocking src/b.c:2 leak | the handle leaks\n```\n\nreview: fx abc125 round 3 REQUEST_CHANGES\nfinding: nit src/c.c:3 naming | a poor name"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(session || ':' || verdict || ':' || form || ':' || coalesce(checkin, '-') || ':' || round || ':' || coalesce(blocking, '-') || ':' || coalesce(nits, '-'), ' ') FROM (SELECT * FROM ctx_review WHERE session IN ('agent-q1', 'agent-q2', 'agent-q3', 'agent-q4') ORDER BY session)")" = \
+  "agent-q1:$RVA:verdict:-:1:-:- agent-q2:$RVA:full:abc124:2:0:0 agent-q3:$RVR:verdict:-:1:-:- agent-q4:$RVR:full:abc125:3:0:1" ] || \
+  fail "review: quoted and fenced lines: $(rsql "SELECT session, verdict, form, checkin, round, blocking, nits FROM ctx_review WHERE session LIKE 'agent-q%'")"
 # a transcript rewritten in place, at the same size or larger, is read again from the start
 mk "$RV/-w-rv/rv-5/subagents/agent-s5.jsonl" s5 /w/rv '[["Review one", [["text", "REQUEST_CHANGES"]]], ["Review it again", [["text", "APPROVE_WITH_NITS"]]]]'
 CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null

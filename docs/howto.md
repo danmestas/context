@@ -1756,7 +1756,12 @@ finding: nit docs/howto.md:905 doc-out-of-step | a subagent's watch goes to its 
 `review:` names the project, the check-in reviewed, the round and the verdict. Each `finding:`
 line is `blocking` or `nit`, the path with its line (the line may be left out), a class name of
 one word, and after a `|` what is wrong. Markup around a line (a list dash, backticks, bold) is
-ignored, and the path may hold spaces. A `finding:` line that cannot be read is counted, and its
+ignored, and the path may hold spaces. The lines may sit in a code block, but a `review:` line in
+plain text wins over one in a block, the last if there are several. A fenced `review:` line counts
+only if every fenced one agrees and the report's own verdict does not contradict it, since a block
+may show an example or an earlier round's lines. Lines quoted with `>` are never read. A finding
+goes with the `review:` line before it, or the first one after it, and only the chosen line's
+findings count. A `finding:` line that cannot be read is counted, and its
 report then shows no count of blocking findings or nits rather than none; `ctx review` says how
 many there are. A report without a `review:` line is counted by its verdict alone, its project is
 the reviewer's working directory's, and its round is the largest `round N` its prompt names (at

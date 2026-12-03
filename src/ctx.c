@@ -19253,6 +19253,7 @@ typedef struct {
   char label[10], path[512], cls[128];
   long line; /* -1: none given */
   char *text;
+  int block; /* the review line it goes with, -1 none */
 } review_finding;
 
 typedef struct {
@@ -19320,21 +19321,36 @@ static int review_finding_line(const char *p, const char *end, review_report *r)
 }
 
 /* A report's lines, and its verdict: the review line's; else the Verdict line's; else that of a line
- * starting with one; else one standing on its own. Code blocks and quoted lines name no verdict but
- * may hold the lines. More than one at a level gives the gravest. */
+ * starting with one; else one standing on its own. More than one at a level gives the gravest.
+ * Code blocks and quoted lines name no verdict. A review line in plain text is the report's own, the
+ * last if there are several; one in a code block counts only when every fenced one agrees and the
+ * report's own words do not contradict it, since a fenced line may be an example or an earlier
+ * round's. Quoted lines are never read. A finding goes with the review line before it, or the
+ * first after it, and only the chosen review line's findings count. */
+typedef struct {
+  int fenced, verdict;
+  long round;
+  char project[256], checkin[128];
+} review_line;
+
 static int review_parse(const char *s, review_report *r) {
   memset(r, 0, sizeof *r);
   size_t n = strlen(s);
   int level[4] = {0}, fence = 0;
   char *c = NULL;
-  size_t cap = 0;
+  size_t cap = 0, nrv = 0;
+  review_line *rv = NULL;
+  long *unread = NULL; /* finding lines not read, by the review line they go with, from -1 */
   for (const char *l = s; l < s + n;) {
     const char *end = memchr(l, '\n', (size_t)(s + n - l));
     if (!end) end = s + n;
     const char *next = end < s + n ? end + 1 : end;
     while (l < end && (*l == ' ' || *l == '\t')) l++;
     if (end - l >= 3 && (!memcmp(l, "```", 3) || !memcmp(l, "~~~", 3))) fence = !fence, l = end; /* the fence line itself */
-    int quoted = fence || (l < end && *l == '>'); /* code and quotes name no verdict, but may hold the lines */
+    if (!fence && l < end && *l == '>') { /* quoted: someone else's words */
+      l = next;
+      continue;
+    }
     while (end > l && strchr(" \t\r*`", end[-1])) end--; /* markup closing the line */
     while (l < end && strchr(" \t-*>`#", *l)) l++;     /* and opening it, with a list number */
     const char *num = l;
@@ -19342,7 +19358,7 @@ static int review_parse(const char *s, review_report *r) {
     if (num > l && num < end && (*num == '.' || *num == ')'))
       for (l = num + 1; l < end && strchr(" \t*`", *l);) l++;
     const char *t;
-    if (!r->full && end - l > 7 && !memcmp(l, "review:", 7)) {
+    if (end - l > 7 && !memcmp(l, "review:", 7)) {
       const char *p = l + 7, *tk[5];
       while (p < end && strchr("*`", *p)) p++; /* a label in bold or code */
       size_t len[5];
@@ -19356,18 +19372,31 @@ static int review_parse(const char *s, review_report *r) {
       for (int i = 1; k == 5 && i <= 3; i++)
         if (len[4] == strlen(review_verdicts[i]) && !memcmp(tk[4], review_verdicts[i], len[4])) v = i;
       if (k == 5 && review_token(&p, end, &t) == 0 && len[2] == 5 && !memcmp(tk[2], "round", 5) && *nb && !*stop && round > 0 && v &&
-          len[0] < sizeof r->project && len[1] < sizeof r->checkin) {
-        r->full = 1;
-        r->verdict = v;
-        r->round = round;
-        snprintf(r->project, sizeof r->project, "%.*s", (int)len[0], tk[0]);
-        snprintf(r->checkin, sizeof r->checkin, "%.*s", (int)len[1], tk[1]);
+          len[0] < sizeof rv->project && len[1] < sizeof rv->checkin) {
+        review_line *g = realloc(rv, (nrv + 1) * sizeof *rv);
+        long *u = realloc(unread, (nrv + 2) * sizeof *unread);
+        if (!g || !u) die("out of memory");
+        rv = g;
+        unread = u;
+        if (!nrv) unread[0] = 0;
+        unread[nrv + 1] = 0;
+        rv[nrv] = (review_line){.fenced = fence, .verdict = v, .round = round};
+        snprintf(rv[nrv].project, sizeof rv[nrv].project, "%.*s", (int)len[0], tk[0]);
+        snprintf(rv[nrv].checkin, sizeof rv[nrv].checkin, "%.*s", (int)len[1], tk[1]);
+        if (!nrv) { /* findings given before the first review line go with it */
+          for (size_t i = 0; i < r->nf; i++) r->f[i].block = 0;
+          unread[1] = r->unparsed;
+          r->unparsed = 0;
+        }
+        nrv++;
       }
     } else if (end - l > 8 && !memcmp(l, "finding:", 8)) {
       const char *p = l + 8;
       while (p < end && strchr("*`", *p)) p++;
-      if (!review_finding_line(p, end, r)) r->unparsed++;
-    } else if (!quoted && end > l) {
+      if (review_finding_line(p, end, r)) r->f[r->nf - 1].block = nrv ? (int)nrv - 1 : -1;
+      else if (nrv) unread[nrv]++;
+      else r->unparsed++;
+    } else if (!fence && end > l) {
       size_t m = (size_t)(end - l);
       if (m + 1 > cap) {
         char *g = realloc(c, cap = m + 1);
@@ -19381,7 +19410,31 @@ static int review_parse(const char *s, review_report *r) {
     l = next;
   }
   free(c);
-  if (!r->full) r->verdict = level[3] ? level[3] : level[2] ? level[2] : level[1];
+  int own = level[3] ? level[3] : level[2] ? level[2] : level[1], chosen = -1;
+  for (size_t i = 0; i < nrv; i++)
+    if (!rv[i].fenced) chosen = (int)i;
+  if (chosen < 0 && nrv) {
+    int agree = 1;
+    for (size_t i = 1; i < nrv; i++)
+      agree &= rv[i].verdict == rv[0].verdict && rv[i].round == rv[0].round && !strcmp(rv[i].project, rv[0].project) && !strcmp(rv[i].checkin, rv[0].checkin);
+    if (agree && (!own || own == rv[0].verdict)) chosen = (int)nrv - 1;
+  }
+  if (chosen >= 0) {
+    r->full = 1;
+    r->verdict = rv[chosen].verdict;
+    r->round = rv[chosen].round;
+    snprintf(r->project, sizeof r->project, "%s", rv[chosen].project);
+    snprintf(r->checkin, sizeof r->checkin, "%s", rv[chosen].checkin);
+    r->unparsed = unread[chosen + 1];
+  } else r->verdict = own;
+  size_t kept = 0;
+  for (size_t i = 0; i < r->nf; i++) {
+    if (r->f[i].block == chosen) r->f[kept++] = r->f[i];
+    else free(r->f[i].text);
+  }
+  r->nf = kept;
+  free(rv);
+  free(unread);
   return r->verdict;
 }
 
