@@ -650,6 +650,68 @@ rules sync with your archive. A rule past its `--until` date expires. Search sho
 rules in force, each under its file name or key; `--history` brings back expired,
 replaced and retired ones.
 
+### Invariants
+
+An invariant is a rule that must hold in any work on one project, such as "Never land
+without CI green" or "The schema change ships with up and down scripts". Rules reach a
+session at its start, but the subagents and workers it briefs often never see them, and
+nothing ties them to the ticket being worked. An invariant goes wherever that work goes:
+
+```sh
+ctx remember "Never land without CI green" --project pi-c --invariant
+ctx rules mark KEY --invariant        # an existing rule from ctx remember becomes one
+ctx rules mark KEY --no-invariant     # and a plain rule again
+ctx invariants [--project P]          # the block to paste into a brief; nothing when there are none
+ctx invariants --off                  # give none anywhere and record nothing
+ctx invariants --on
+```
+
+Each is a rule like any other, so `ctx rules` lists it, marked `invariant`, and `retire`,
+`restore`, `--until`, the history and the judge that checks rules against your words all
+work on it. What it adds is where it is shown:
+
+- `ctx ticket show ID` and `ctx ticket claim ID` print the ticket's project's invariants
+  after its fields, so whoever picks up the work reads them;
+- `ctx invariants` prints the same block, for an orchestrator to put in a brief;
+- `ctx rules offer`, the hook at session start, gives them in a block of their own, ahead
+  of the other rules, and at `SubagentStart`, where it already runs, gives them to every
+  subagent beside the line about the archive. A worker that is a Claude Code or pic session
+  gets them from its own session start. A worker in a harness with no such hook, Codex for
+  one, gets them only from its brief and from `ticket show` and `claim`.
+
+The block reads:
+
+```
+Invariants for pi-c, which must hold in any work on it (`ctx invariants --project pi-c`):
+- Never land without CI green (3f2a1b9c0d1e)
+- The schema change ships with up and down scripts (77a0c4e2b915)
+```
+
+An invariant belongs to one project and never reaches another. `--global` and `--project
+'*'` refuse it, `ctx rules move` will not send one to every project, and only a rule from
+`ctx remember` can be one, since a rule read from a file is imported again as it is.
+A project holds at most 5, so the list stays short enough to be read; the sixth is refused
+until one is retired. The checks that retire rules on their own leave invariants alone:
+an identical plain copy does not collapse one, global instructions do not cover one (they
+never reach a ticket or a brief), and none joins a group offered as "Same rule in several
+projects".
+
+Each time ctx gives invariants out it records which way, the project, the session (from
+`CTX_SESSION`, `CLAUDE_CODE_SESSION_ID` or the hook) and the time finding them took, kept
+30 days. `ctx doctor` reports it in one line, so the feature can be judged worth keeping:
+
+```
+ok        invariants 4 in 2 projects; served 37 times in the last 30 days to 9 sessions (ticket show 12, claim 4, brief 3, session start 10, subagent 8), adding a median of 0.1 ms, p95 0.3 ms
+```
+
+The time is ctx's own, from looking the invariants up to printing them; the hook's whole
+run, record included, is in `ctx stats --hooks` under `rules-offer`. Nothing counts
+violations caught: ctx cannot see one.
+
+This needs version 27 of the archive, which adds the two tables; `ctx migrate down 26`
+takes them away and leaves each invariant a plain rule of its own project. Going up again,
+run `ctx rules import` once to find them.
+
 ### Fewer copies of the same rule
 
 Most redundancy is not a rule said twice in one project in different words: on the
@@ -872,6 +934,9 @@ the pic conversation a reviewer should read. Secrets are redacted as in the arch
 `ctx ticket show` lists the notes after the ticket's body, oldest first. A session that
 resumes or is compacted is told, at its start, the tickets it has claimed and not
 finished. `--short` prints the id, the project and the title cut to about 70 characters.
+
+`ctx ticket show` and `ctx ticket claim` also print the invariants of the ticket's project,
+the rules that must hold in any work on it; see [Invariants](#invariants).
 
 A claim belongs to one person. When `repo:me` has a remote, `ctx` syncs before and
 after a claim, so two machines cannot both take the same ticket.
@@ -1293,6 +1358,7 @@ To go back to an older `ctx`:
 |---|---|---|
 | 22 | `ctx usage`: `ctx_usage` (spend per response), `ctx_usage_read` (how far each session record was read), `ctx_limit` (plan limit readings) | drops the three tables and the `ctx_meta` keys `account:*`, `plan-told:*` and `handoff_points` |
 | 23 | `ctx_usage` keyed on the response alone, with `folder` and `purpose`; `ctx_account_seen` (the logins seen per Claude Code config folder); the handoff points | drops `ctx_account_seen` and `handoff_points`, puts back version 22's `ctx_usage`, empty, and clears `ctx_usage_read` |
+| 27 | invariants: `ctx_invariant` (the keys of the rules marked as invariants) and `ctx_invariant_served` (each time they were given out) | drops both tables and the `ctx_meta` key `invariants`; each invariant stays a rule of its project |
 
 Going up to 23 empties `ctx_usage` and clears `ctx_usage_read`, and the next collection reads every
 session record again into the new table: the records hold everything the old table did. Spend from
@@ -1416,8 +1482,9 @@ ok        scan    last run 12 min ago
 ```
 
 Problems come first, then what is watched, then an `ok` line for each of hooks, search and the
-scan that has neither, and a `wake` line with the figures for `ctx ticket watch` once any ticket
-has been watched (see [Work with tickets](#work-with-tickets)). It exits 1 while any finding is open and 0 otherwise, and reads only the
+scan that has neither, a `wake` line with the figures for `ctx ticket watch` once any ticket
+has been watched (see [Work with tickets](#work-with-tickets)), and an `invariants` line once any
+invariant exists (see [Invariants](#invariants)). It exits 1 while any finding is open and 0 otherwise, and reads only the
 archive's tables and the scan stamp.
 
 ctx tells you of open problems where you already look. At session start the context ctx adds

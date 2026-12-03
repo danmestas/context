@@ -34,7 +34,7 @@
 #include "migrate.h"
 
 #define CTX_VERSION "0.0.1"
-#define CTX_USER_VERSION 26    /* PRAGMA user_version once initialized */
+#define CTX_USER_VERSION 27    /* PRAGMA user_version once initialized */
 #define CTX_DERIVED_VERSION 7 /* raise when schema/index.sql changes; ctx then rebuilds */
 
 /* A tool's output is kept up to this size at each end; the middle is cut. */
@@ -3096,6 +3096,11 @@ static long long calls_ingest(sqlite3 *db, time_t now) {
   sqlite3_bind_text(q, 1, old, -1, SQLITE_STATIC);
   sqlite3_step(q);
   sqlite3_finalize(q);
+  /* invariant servings past the figures' window */
+  q = db_prepare(db, "DELETE FROM ctx_invariant_served WHERE julianday(at) < julianday(?1, 'unixepoch', '-30 days')");
+  sqlite3_bind_int64(q, 1, (sqlite3_int64)now);
+  sqlite3_step(q);
+  sqlite3_finalize(q);
   /* watches past the figures' window: told ones, and ones whose session is long gone */
   q = db_prepare(db, "DELETE FROM ctx_ticket_watch WHERE julianday(coalesce(delivered_at, at)) < julianday(?1, 'unixepoch', '-30 days')");
   sqlite3_bind_int64(q, 1, (sqlite3_int64)now);
@@ -3379,6 +3384,53 @@ static void doctor_wake(sqlite3 *db, time_t now) {
   printf("%-10s%-8s%s\n", "ok", "wake", line);
 }
 
+/* What invariants did in the last 30 days, as one doctor line, so they can be judged worth keeping:
+ * how many there are, how often and to how many sessions they went out and which way, and the time
+ * finding them added (median and p95). Nothing is said by an archive that never had one. */
+#define SERVED_RECENT " FROM ctx_invariant_served WHERE julianday(at) >= julianday(?1, 'unixepoch', '-30 days')"
+static void doctor_invariants(sqlite3 *db, time_t now) {
+  sqlite3_stmt *q = NULL;
+  long off = 0, held = 0, projects = 0, served = 0, sessions = 0, by[5] = {0}, med = 0, p95 = 0;
+  if (!db || sqlite3_prepare_v2(db, "SELECT (SELECT count(*) FROM ctx_meta WHERE key = 'invariants' AND value = 'off'),"
+                                    " (SELECT count(*) || ' ' || count(DISTINCT d.project) FROM ctx_invariant i JOIN ctx_doc d ON d.kind = 'rule' AND d.name = i.key"
+                                    "  WHERE d.status IS NULL),"
+                                    " count(*), count(DISTINCT nullif(session, '')), coalesce(sum(via = 'show'), 0), coalesce(sum(via = 'claim'), 0),"
+                                    " coalesce(sum(via = 'brief'), 0), coalesce(sum(via = 'session'), 0), coalesce(sum(via = 'subagent'), 0)" SERVED_RECENT,
+                                -1, &q, NULL) != SQLITE_OK) {
+    sqlite3_finalize(q);
+    return;
+  }
+  sqlite3_bind_int64(q, 1, (sqlite3_int64)now);
+  if (sqlite3_step(q) == SQLITE_ROW) {
+    off = sqlite3_column_int64(q, 0);
+    sscanf((const char *)sqlite3_column_text(q, 1), "%ld %ld", &held, &projects);
+    served = sqlite3_column_int64(q, 2);
+    sessions = sqlite3_column_int64(q, 3);
+    for (int i = 0; i < 5; i++) by[i] = sqlite3_column_int64(q, 4 + i);
+  }
+  sqlite3_finalize(q);
+  if (!off && !held && !served) return;
+  for (int k = 0; k < 2 && served; k++) { /* the median, then the p95, as ctx stats --hooks takes them */
+    q = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT us" SERVED_RECENT " ORDER BY us LIMIT 1 OFFSET ?2", -1, &q, NULL) == SQLITE_OK) {
+      sqlite3_bind_int64(q, 1, (sqlite3_int64)now);
+      sqlite3_bind_int64(q, 2, k ? served * 95 / 100 : served / 2);
+      if (sqlite3_step(q) == SQLITE_ROW) *(k ? &p95 : &med) = (long)sqlite3_column_int64(q, 0);
+    }
+    sqlite3_finalize(q);
+  }
+  char line[400], a[24], b[24];
+  snprintf(a, sizeof a, med < 10000 ? "%.1f ms" : "%.0f ms", (double)med / 1000);
+  snprintf(b, sizeof b, p95 < 10000 ? "%.1f ms" : "%.0f ms", (double)p95 / 1000);
+  int n = snprintf(line, sizeof line, "%s%ld in %ld project%s; ", off ? "off (ctx invariants --on); " : "", held, projects, projects == 1 ? "" : "s");
+  if (!served) snprintf(line + n, sizeof line - (size_t)n, "none served in the last 30 days");
+  else
+    snprintf(line + n, sizeof line - (size_t)n,
+             "served %ld time%s in the last 30 days to %ld session%s (ticket show %ld, claim %ld, brief %ld, session start %ld, subagent %ld),"
+             " adding a median of %s, p95 %s", served, served == 1 ? "" : "s", sessions, sessions == 1 ? "" : "s", by[0], by[1], by[2], by[3], by[4], a, b);
+  printf("%-10s%s %s\n", "ok", "invariants", line);
+}
+
 /* ctx doctor: problems first, then what is being watched, then what is fine, in plain words.
  * Exits 1 while any problem is open. Reads the tables and the scan stamp, nothing else. */
 static int cmd_doctor(void) {
@@ -3445,6 +3497,7 @@ static int cmd_doctor(void) {
     else printf("%-10s%-8slast run %ld min ago\n", "ok", "scan", age / 60);
   }
   doctor_wake(db, now);
+  doctor_invariants(db, now);
   sqlite3_close(db);
   if (!open) puts("No problems.");
   else printf("%ld problem%s.\n", open, open == 1 ? "" : "s");
@@ -5041,6 +5094,81 @@ static char *ticket_new(sqlite3 *db, const char *title, const char *type, const 
   return id;
 }
 
+/* Invariants: rules from ctx remember whose technote says `kind: invariant`, things that must hold
+ * in any work on their project. ctx_invariant lists their keys, rebuilt with the rule index. At most
+ * INVARIANT_CAP a project, so the list stays short enough to be read, and never one for every
+ * project, so none reaches another. */
+#define INVARIANT_CAP 5
+#define INVARIANTS_ON " NOT EXISTS (SELECT 1 FROM ctx_meta WHERE key = 'invariants' AND value = 'off')"
+/* SQL true when the rule keyed by column c is an invariant */
+#define IS_INVARIANT(c) "EXISTS (SELECT 1 FROM ctx_invariant i WHERE i.key = " c ")"
+/* the active invariants of project ?1 */
+#define INVARIANT_COUNT "SELECT count(*) FROM ctx_invariant i JOIN ctx_doc d ON d.kind = 'rule' AND d.name = i.key WHERE d.status IS NULL AND d.project = ?1"
+
+static long mono_us(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (long)t.tv_sec * 1000000L + t.tv_nsec / 1000;
+}
+
+/* Appends project's invariants to out as one block and returns how many it lists: none, with
+ * nothing added, when it has none, when they are off, or on an archive from before them. Hooks
+ * call this, so it never fails. */
+static int invariants_block(sqlite3 *db, const char *project, buf *out) {
+  sqlite3_stmt *q = NULL;
+  if (!project || !*project || !strcmp(project, "*")) return 0;
+  if (sqlite3_prepare_v2(db, "SELECT CASE WHEN d.name GLOB 'manual:*' THEN substr(d.name, 8) ELSE d.name END, d.title, count(*) OVER ()"
+                             " FROM ctx_invariant i JOIN ctx_doc d ON d.kind = 'rule' AND d.name = i.key"
+                             " WHERE d.status IS NULL AND d.project = ?1 AND" INVARIANTS_ON " ORDER BY d.title, d.name",
+                         -1, &q, NULL) != SQLITE_OK) {
+    sqlite3_finalize(q);
+    return 0;
+  }
+  sqlite3_bind_text(q, 1, project, -1, SQLITE_STATIC);
+  int n = 0, all = 0;
+  while (n < INVARIANT_CAP && sqlite3_step(q) == SQLITE_ROW) { /* past the cap only by a sync from another machine */
+    all = sqlite3_column_int(q, 2);
+    if (!n) buf_fmt(out, "Invariants for %s, which must hold in any work on it (`ctx invariants --project %s`):", project, project);
+    buf_fmt(out, "\n- %s (%s)", sqlite3_column_text(q, 1), sqlite3_column_text(q, 0));
+    n++;
+  }
+  if (all > n) buf_fmt(out, "\n- and %d more past the cap of %d: `ctx rules --project %s`", all - n, INVARIANT_CAP, project);
+  sqlite3_finalize(q);
+  return n;
+}
+
+/* Records that n invariants of project went out, which way, to which session, and the microseconds
+ * finding them took. Best effort: a busy archive or one from before them records nothing. */
+static void invariants_served(sqlite3 *db, const char *via, const char *project, const char *session, int n, long us) {
+  sqlite3_stmt *q = NULL;
+  if (n > 0 && sqlite3_prepare_v2(db, "INSERT INTO ctx_invariant_served(at, via, project, session, n, us) VALUES (datetime('now'), ?1, ?2, ?3, ?4, ?5)",
+                                  -1, &q, NULL) == SQLITE_OK) {
+    sqlite3_bind_text(q, 1, via, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 2, project, -1, SQLITE_STATIC);
+    sqlite3_bind_text(q, 3, session ? session : "", -1, SQLITE_STATIC);
+    sqlite3_bind_int(q, 4, n);
+    sqlite3_bind_int64(q, 5, us < 0 ? 0 : us);
+    sqlite3_step(q);
+  }
+  sqlite3_finalize(q);
+}
+
+static const char *watch_session(void);
+
+/* Prints project's invariants after a blank line, for ticket show, claim and ctx invariants, and
+ * records the serving for the session the command runs in. */
+static int invariants_print(sqlite3 *db, const char *via, const char *project, int blank) {
+  long t0 = mono_us();
+  buf b = {0};
+  int n = invariants_block(db, project, &b);
+  long us = mono_us() - t0;
+  if (n) printf("%s%.*s\n", blank ? "\n" : "", (int)b.n, b.p);
+  const char *session = watch_session();
+  invariants_served(db, via, project, session ? session : "", n, us);
+  free(b.p);
+  return n;
+}
+
 /* The claim ctx recorded for a ticket by its holder's gate runs, if any. */
 /* The notes added with ctx ticket note, oldest first, for ctx ticket show. */
 static void ticket_show_notes(sqlite3 *db, const char *ticket) {
@@ -5618,6 +5746,7 @@ static int cmd_ticket(int argc, char **argv) {
       if (*sqlite3_column_text(q, 6)) printf("blocked by: %s\n", sqlite3_column_text(q, 6));
       if (*sqlite3_column_text(q, 7)) printf("result: %s\n", sqlite3_column_text(q, 7));
       ticket_show_claim(db, full);
+      invariants_print(db, "show", tproject, 1); /* whoever picks up the work sees what must hold */
       if (*sqlite3_column_text(q, 4)) printf("\n%s\n", sqlite3_column_text(q, 4));
       ticket_show_notes(db, full);
     } else if (!strcmp(sub, "claim")) {
@@ -5697,6 +5826,7 @@ static int cmd_ticket(int argc, char **argv) {
       const char *session = watch_session();
       if (session) watch_record(db, full, session);
     }
+    if (!rc && !strcmp(sub, "claim")) invariants_print(db, "claim", tproject, 1);
     free(full);
   }
   sqlite3_close(db);
@@ -5861,6 +5991,7 @@ static void mkdirs(const char *path) { /* every parent of path */
 }
 
 static char *sha3_hex(const char *p, size_t n) {
+  if (!n) return strdup("a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"); /* libfossil hashes no empty input */
   char *h = fsl_sha3sum_cstr(p, (long long)n);
   if (!h) die("cannot hash");
   char *out = strdup(h);
@@ -10318,7 +10449,10 @@ static void rules_index(sqlite3 *db) {
   sqlite3_int64 repo = db_int(db, "SELECT id FROM ctx_repo WHERE name = 'me'");
   db_exec(db, "BEGIN IMMEDIATE;"
               "DELETE FROM ctx_chunk WHERE doc_id IN (SELECT id FROM ctx_doc WHERE kind = 'rule');"
-              "DELETE FROM ctx_doc WHERE kind = 'rule';");
+              "DELETE FROM ctx_doc WHERE kind = 'rule';"
+              "DELETE FROM ctx_invariant;");
+  sqlite3_stmt *inv_drop = db_prepare(db, "DELETE FROM ctx_invariant WHERE key = ?1");
+  sqlite3_stmt *inv_add = db_prepare(db, "INSERT OR IGNORE INTO ctx_invariant(key) VALUES (?1)");
   sqlite3_stmt *notes = db_prepare(db,
       "SELECT substr(t.tagname, 7), b.uuid, max(e.mtime), CAST(fsl_technote(substr(t.tagname, 7)) AS TEXT)"
       " FROM fslrepo_me_event e JOIN fslrepo_me_tag t ON t.tagid = e.tagid JOIN fslrepo_me_blob b ON b.rid = e.objid"
@@ -10373,6 +10507,14 @@ static void rules_index(sqlite3 *db) {
       if (sqlite3_step(active) != SQLITE_ROW) snprintf(status, sizeof status, "faded");
       sqlite3_reset(active);
     }
+    sqlite3_bind_text(inv_drop, 1, k, -1, SQLITE_STATIC); /* the newest technote says whether it is one */
+    sqlite3_step(inv_drop);
+    sqlite3_reset(inv_drop);
+    if (!strcmp(kind, "invariant") && !strncmp(k, "manual:", 7) && strcmp(project, "*")) { /* never one for every project */
+      sqlite3_bind_text(inv_add, 1, k, -1, SQLITE_STATIC);
+      sqlite3_step(inv_add);
+      sqlite3_reset(inv_add);
+    }
     const char *body = rule_body(text);
     char title[200];
     rule_title(body, title, sizeof title);
@@ -10415,6 +10557,8 @@ static void rules_index(sqlite3 *db) {
   sqlite3_finalize(past);
   sqlite3_finalize(faded);
   sqlite3_finalize(active);
+  sqlite3_finalize(inv_drop);
+  sqlite3_finalize(inv_add);
   char *sig = active_signature(db);
   sqlite3_stmt *keep = db_prepare(db, "INSERT OR REPLACE INTO ctx_meta(key, value) VALUES ('rules_active', ?1)");
   sqlite3_bind_text(keep, 1, sig, -1, SQLITE_STATIC);
@@ -10569,7 +10713,9 @@ static char *rule_text_hash(const char *body) {
 /* Saves a rule again, keeping every field but these: the project, when project is given, and the
  * status, by and reason, when set_status is 1 (a NULL status makes it active). The caller has
  * the private repository in use. Returns 0 when there is no such rule. */
-static int rule_resave(sqlite3 *db, const char *key, const char *project, int set_status, const char *status, const char *by, const char *reason) {
+/* kind_to, when given, replaces the rule's kind ("" for none): how a rule becomes an invariant and back. */
+static int rule_resave_kind(sqlite3 *db, const char *key, const char *project, const char *kind_to, int set_status, const char *status, const char *by,
+                            const char *reason) {
   sqlite3_stmt *q = db_prepare(db, "SELECT d.project, CAST(fsl_technote(r.technote) AS TEXT) FROM ctx_rule r"
                                    " JOIN ctx_doc d ON d.kind = 'rule' AND d.name = r.key WHERE r.key = ?1");
   sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
@@ -10592,7 +10738,7 @@ static int rule_resave(sqlite3 *db, const char *key, const char *project, int se
   rule_field(text, "by", was_by, cap);
   rule_field(text, "reason", was_reason, cap);
   rule_t r = {.key = key, .project = project ? project : (const char *)sqlite3_column_text(q, 0), .source = src, .origin = origin, .until = until,
-              .kind = kind, .written = written, .agent = agent, .status = set_status ? status : was_status, .by = set_status ? by : was_by,
+              .kind = kind_to ? kind_to : kind, .written = written, .agent = agent, .status = set_status ? status : was_status, .by = set_status ? by : was_by,
               .reason = set_status ? reason : was_reason, .body = rule_body(text)};
   rule_save(db, &r);
   sqlite3_finalize(q);
@@ -10600,6 +10746,10 @@ static int rule_resave(sqlite3 *db, const char *key, const char *project, int se
   free(was_by);
   free(was_reason);
   return 1;
+}
+
+static int rule_resave(sqlite3 *db, const char *key, const char *project, int set_status, const char *status, const char *by, const char *reason) {
+  return rule_resave_kind(db, key, project, NULL, set_status, status, by, reason);
 }
 
 /* Saves a rule again with a new status, keeping its other fields; a NULL status makes it
@@ -10867,7 +11017,7 @@ static long rules_collapse(sqlite3 *db, int dry) {
       "SELECT d.name, d.project, c.body, coalesce((SELECT min(e.mtime) FROM fslrepo_me_event e JOIN fslrepo_me_tag t ON t.tagid = e.tagid"
       "  WHERE t.tagname = 'event-' || r.technote), 0)"
       " FROM ctx_doc d JOIN ctx_chunk c ON c.doc_id = d.id AND c.seq = 0 JOIN ctx_rule r ON r.key = d.name"
-      " WHERE d.kind = 'rule' AND d.status IS NULL AND " NOT_INSTRUCTIONS("d.name"));
+      " WHERE d.kind = 'rule' AND d.status IS NULL AND " NOT_INSTRUCTIONS("d.name") " AND NOT " IS_INVARIANT("d.name"));
   copy_rule *r = NULL;
   size_t n = 0;
   while (sqlite3_step(q) == SQLITE_ROW) {
@@ -11047,13 +11197,13 @@ static long rules_import(sqlite3 *db) {
 /* Saves a new rule under a fresh manual key, written to key, as ctx remember does. The body is
  * already redacted; the origin is the turn it was said in, else this session. The caller has
  * the private repository in use. */
-static void rule_new(sqlite3 *db, const char *body, const char *project, const char *origin, const char *until, char key[40]) {
+static void rule_new(sqlite3 *db, const char *body, const char *project, const char *origin, const char *until, const char *kind, char key[40]) {
   sqlite3_stmt *q = db_prepare(db, "SELECT 'manual:' || lower(hex(randomblob(6)))");
   sqlite3_step(q);
   snprintf(key, 40, "%s", sqlite3_column_text(q, 0));
   sqlite3_finalize(q);
   const char *session = getenv("CTX_SESSION");
-  rule_t r = {.key = key, .project = project, .origin = origin && *origin ? origin : session ? session : "", .until = until, .body = body};
+  rule_t r = {.key = key, .project = project, .origin = origin && *origin ? origin : session ? session : "", .until = until, .kind = kind, .body = body};
   rule_save(db, &r);
 }
 
@@ -11111,12 +11261,27 @@ static int project_named(sqlite3 *db, const char *text, char *out, size_t cap) {
   return found;
 }
 
-/* ctx remember TEXT [--project P | --global] [--until DATE] [--from TURN]
+/* Dies unless project can take one more invariant: one of its own, below the cap. key, when given,
+ * is the rule about to become one, so it is not counted against itself. */
+static void invariant_room(sqlite3 *db, const char *project, const char *key) {
+  if (!strcmp(project, "*"))
+    die("an invariant holds for one project, so it cannot be for every project; give it --project P");
+  sqlite3_stmt *q = db_prepare(db, INVARIANT_COUNT " AND i.key IS NOT ?2");
+  sqlite3_bind_text(q, 1, project, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 2, key, -1, SQLITE_STATIC);
+  int n = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int(q, 0) : 0;
+  sqlite3_finalize(q);
+  if (n >= INVARIANT_CAP)
+    die("%s already has %d invariants, the most a project holds so that each is read; retire one first"
+        " (ctx invariants --project %s lists them)", project, n, project);
+}
+
+/* ctx remember TEXT [--project P | --global] [--until DATE] [--from TURN] [--invariant]
  * ctx rules [--all] [--project P] | import | retire KEY --reason WHY [--by KEY] | restore KEY */
 static int cmd_remember(int argc, char **argv) {
   const char *text = NULL, *project = NULL, *until = NULL, *from = NULL;
-  int global = 0;
-#define REMEMBER_USAGE "usage: ctx remember TEXT [--project P | --global] [--until DATE] [--from TURN]"
+  int global = 0, invariant = 0;
+#define REMEMBER_USAGE "usage: ctx remember TEXT [--project P | --global] [--until DATE] [--from TURN] [--invariant]"
   for (int i = 0; i < argc; i++) {
     const char *a = argv[i];
     int value = !strcmp(a, "--project") || !strcmp(a, "--until") || !strcmp(a, "--from");
@@ -11125,6 +11290,7 @@ static int cmd_remember(int argc, char **argv) {
     else if (!strcmp(a, "--until")) until = argv[++i];
     else if (!strcmp(a, "--from")) from = argv[++i];
     else if (!strcmp(a, "--global")) global = 1;
+    else if (!strcmp(a, "--invariant")) invariant = 1;
     else if (a[0] == '-') die("unknown option %s\n" REMEMBER_USAGE, a); /* --help once became a rule */
     else if (!text) text = a;
     else die(REMEMBER_USAGE);
@@ -11133,6 +11299,8 @@ static int cmd_remember(int argc, char **argv) {
   if (text[strspn(text, " \t\r\n")] == '-') die("a rule cannot start with '-': it reads as an option\n" REMEMBER_USAGE);
   if (global && project && strcmp(project, "*")) die("--global is every project; it cannot go with --project %s\n" REMEMBER_USAGE, project);
   if (global) project = "*";
+  if (invariant && project && !strcmp(project, "*"))
+    die("an invariant holds for one project, so it cannot be for every project; give it --project P\n" REMEMBER_USAGE);
 #undef REMEMBER_USAGE
   sqlite3 *db = ctx_open();
   if (project && !strcmp(project, "*") && !global) { /* every project: a fact about one is refused */
@@ -11161,10 +11329,11 @@ static int cmd_remember(int argc, char **argv) {
   open_private(db);
   db_exec(db, "SELECT fsl_use('repo:me')");
   db_exec(db, "BEGIN IMMEDIATE");
-  rule_new(db, clean.p, proj, origin, until, key);
+  if (invariant) invariant_room(db, proj, NULL);
+  rule_new(db, clean.p, proj, origin, until, invariant ? "invariant" : NULL, key);
   db_exec(db, "COMMIT");
   rules_index(db);
-  printf("%s %s%s%s\n", key + 7, proj, until ? " until " : "", until ? until : "");
+  printf("%s %s%s%s%s\n", key + 7, proj, invariant ? " invariant" : "", until ? " until " : "", until ? until : "");
   free(clean.p);
   free(proj);
   sqlite3_close(db);
@@ -11344,18 +11513,32 @@ static int rules_offer(void) {
   }
   char *project = *hook_cwd ? project_for(db, hook_cwd) : current_project(db);
   sqlite3_stmt *q = NULL;
-  if (!strcmp(hook_event, "SubagentStart")) { /* a subagent starts without the note; it gets that one line and nothing else */
-    if (sqlite3_prepare_v2(db, "SELECT json_object('hookSpecificOutput', json_object('hookEventName', 'SubagentStart', 'additionalContext',"
-                               " 'Past sessions of ' || ?1 || ' are archived (' || count(*) || ' session days), tool output included. Before guessing at"
-                               " history, search them: `ctx search WORDS` with two or three exact names or error words, then `ctx turn ID 2 5` to read"
-                               " around a hit.')) FROM ctx_doc WHERE kind = 'session' AND project = ?1 HAVING count(*) > 0", -1, &q, NULL) == SQLITE_OK) {
+  /* the project's invariants, which a session and a subagent alike are given whole */
+  long inv_t0 = mono_us();
+  buf inv = {0};
+  int ninv = invariants_block(db, project, &inv);
+  long inv_us = mono_us() - inv_t0;
+  if (!strcmp(hook_event, "SubagentStart")) { /* a subagent starts without the note; it gets that line and the invariants, nothing else */
+    int sessions = 0;
+    if (sqlite3_prepare_v2(db, "SELECT count(*) FROM ctx_doc WHERE kind = 'session' AND project = ?1", -1, &q, NULL) == SQLITE_OK) {
       sqlite3_bind_text(q, 1, project, -1, SQLITE_STATIC);
-      if (sqlite3_step(q) == SQLITE_ROW) {
-        call_say((const char *)sqlite3_column_text(q, 0), "offered");
-        noted_mark(session, 0); /* told: ctx gate leaves this session alone */
-      }
-      sqlite3_finalize(q);
+      if (sqlite3_step(q) == SQLITE_ROW) sessions = sqlite3_column_int(q, 0);
     }
+    sqlite3_finalize(q);
+    buf sub = {0};
+    if (sessions)
+      buf_fmt(&sub, "Past sessions of %s are archived (%d session days), tool output included. Before guessing at history, search them:"
+                    " `ctx search WORDS` with two or three exact names or error words, then `ctx turn ID 2 5` to read around a hit.", project, sessions);
+    if (ninv) {
+      buf_str(&sub, sub.n ? "\n\n" : "");
+      buf_add(&sub, inv.p, inv.n);
+    }
+    if (sub.n && hook_say_context(db, "SubagentStart", sub.p, sub.n, "offered", 0)) {
+      if (sessions) noted_mark(session, 0); /* told: ctx gate leaves this session alone */
+      invariants_served(db, "subagent", project, session, ninv, inv_us);
+    }
+    free(sub.p);
+    free(inv.p);
     free(project);
     free(path);
     sqlite3_close(db);
@@ -11368,15 +11551,18 @@ static int rules_offer(void) {
                                   " `ctx remember \"TEXT\"`. Add `--project '*'` only for how the user works in every project,"
                                   " never for a fact about one project.";
   static const char more_fmt[] = "\n\u2026 %d more: `ctx rules`";
-  const size_t room = OFFER_MAX - (sizeof save_line - 1) - (sizeof more_fmt + 8); /* the count fits in 10 digits */
+  size_t room = OFFER_MAX - (sizeof save_line - 1) - (sizeof more_fmt + 8); /* the count fits in 10 digits */
+  room = inv.n + 2 < room ? room - inv.n - 2 : 0; /* the invariants come first; the rules have what they leave */
   buf text = {0};
   int n = 0, rules = 0;
-  if (sqlite3_prepare_v2(db,
-          "SELECT CASE WHEN name GLOB 'manual:*' THEN substr(name, 8) ELSE replace(name, rtrim(name, replace(name, '/', '')), '') END, title,"
-          " count(*) OVER ()" /* every active rule, before the limit */
-          " FROM ctx_doc WHERE kind = 'rule' AND status IS NULL AND project IN (?1, '*')"
-          " AND " NOT_INSTRUCTIONS("name") " AND (?2 = '' OR name NOT GLOB ?2 || '*')"
-          " ORDER BY name GLOB 'manual:*' DESC, mtime DESC LIMIT 15" /* manual rules first */, -1, &q, NULL) == SQLITE_OK) {
+#define OFFER_RULES_SQL(but)                                                                                                         \
+  "SELECT CASE WHEN name GLOB 'manual:*' THEN substr(name, 8) ELSE replace(name, rtrim(name, replace(name, '/', '')), '') END, title," \
+  " count(*) OVER ()" /* every active rule, before the limit */                                                                       \
+  " FROM ctx_doc WHERE kind = 'rule' AND status IS NULL AND project IN (?1, '*')"                                                     \
+  " AND " NOT_INSTRUCTIONS("name") " AND (?2 = '' OR name NOT GLOB ?2 || '*')" but                                                    \
+  " ORDER BY name GLOB 'manual:*' DESC, mtime DESC LIMIT 15" /* manual rules first */
+  /* invariants are given in their own block; an archive from before them has no table to ask */
+  if (sqlite3_prepare_v2(db, ninv ? OFFER_RULES_SQL(" AND NOT " IS_INVARIANT("name")) : OFFER_RULES_SQL(""), -1, &q, NULL) == SQLITE_OK) {
     sqlite3_bind_text(q, 1, project, -1, SQLITE_STATIC);
     sqlite3_bind_text(q, 2, here, -1, SQLITE_STATIC);
     while (n < OFFER_RULES && sqlite3_step(q) == SQLITE_ROW) {
@@ -11488,6 +11674,10 @@ static int rules_offer(void) {
       buf_str(&all, line);
       noted_mark(session, 0); /* told: ctx gate leaves this session alone */
     }
+    if (ninv) {
+      buf_str(&all, all.n ? "\n\n" : "");
+      buf_add(&all, inv.p, inv.n);
+    }
     if (conflicts) {
       snprintf(line, sizeof line, "%sctx has %d pair%s of passages recorded where this project's documents disagree. Before relying on a figure,"
                " default, name or behaviour taken from the documents, run `ctx docs conflicts` to see whether it is disputed, and say so if it is.",
@@ -11563,9 +11753,10 @@ static int rules_offer(void) {
       }
       if (review_now) sqlite3_exec(rw, "INSERT OR REPLACE INTO ctx_meta(key, value) VALUES ('review_offered', date('now'))", NULL, NULL, NULL);
     }
-    hook_say_context(db, "SessionStart", all.p, all.n, "offered", hook_is_agy);
+    if (hook_say_context(db, "SessionStart", all.p, all.n, "offered", hook_is_agy)) invariants_served(db, "session", project, session, ninv, inv_us);
     free(all.p);
   }
+  free(inv.p);
   free(text.p);
   free(tent.p);
   free(brief.p);
@@ -13518,8 +13709,8 @@ static int rules_covered(sqlite3 *db, int dry, int quiet) {
   }
   sqlite3_stmt *q = db_prepare(db,
       "SELECT d.name, d.project, c.body FROM ctx_doc d JOIN ctx_chunk c ON c.doc_id = d.id AND c.seq = 0"
-      " WHERE d.kind = 'rule' AND d.status IS NULL AND d.project <> '*'"
-      " AND " NOT_INSTRUCTIONS("d.name") " ORDER BY d.project, d.name");
+      " WHERE d.kind = 'rule' AND d.status IS NULL AND d.project <> '*'" /* an invariant stays its own project's */
+      " AND " NOT_INSTRUCTIONS("d.name") " AND NOT " IS_INVARIANT("d.name") " ORDER BY d.project, d.name");
   /* a verdict undone by a revival no longer stands; the person's own restores are kept apart */
   sqlite3_stmt *known = db_prepare(db, "SELECT 1 FROM ctx_rule_covered WHERE key = ?1 AND rule_hash = ?2 AND global_hash = ?3 AND undone = 0"
                                        " UNION ALL SELECT 1 FROM ctx_rule_restore WHERE key = ?1 AND rule_hash = ?2 AND global_hash = ?3");
@@ -14726,8 +14917,8 @@ static int same_member_order(const same_rule *r, size_t a, size_t b) {
 static void same_find(sqlite3 *db, same_rule **rules, size_t *nr, same_group **groups, size_t *ng) {
   sqlite3_stmt *q = db_prepare(db,
       "SELECT d.name, d.project, d.title, c.body FROM ctx_doc d JOIN ctx_chunk c ON c.doc_id = d.id AND c.seq = 0"
-      " WHERE d.kind = 'rule' AND d.status IS NULL AND d.project <> '*'"
-      " AND " NOT_INSTRUCTIONS("d.name") " ORDER BY d.project, d.name");
+      " WHERE d.kind = 'rule' AND d.status IS NULL AND d.project <> '*'" /* an invariant stays its own project's */
+      " AND " NOT_INSTRUCTIONS("d.name") " AND NOT " IS_INVARIANT("d.name") " ORDER BY d.project, d.name");
   same_rule *r = NULL;
   size_t n = 0;
   while (sqlite3_step(q) == SQLITE_ROW) {
@@ -16673,7 +16864,7 @@ static long same_apply(sqlite3 *db, int global, int n_keys, char **given, char m
     if (prior) buf_str(prior, "]");
     sqlite3_finalize(note);
     char *text = rule_unwrapped(bodies[0]);
-    rule_new(db, text, "*", NULL, NULL, made);
+    rule_new(db, text, "*", NULL, NULL, NULL, made);
     free(text);
     for (size_t i = 0; i < n; i++) rule_set_status(db, keys[i], "replaced", made, "made global");
   }
@@ -17406,6 +17597,34 @@ static int rules_redundant(sqlite3 *db, int argc, char **argv) {
   return 0;
 }
 
+/* ctx invariants [--project P]: the project's invariants as one block, to put in a brief; nothing
+ * when it has none. --off and --on switch the feature everywhere: ticket show and claim, this
+ * command and the hooks give none while it is off, and nothing is recorded. */
+static int cmd_invariants(int argc, char **argv) {
+  const char *project = NULL;
+  int sw = 0; /* 1 off, 2 on */
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--project") && i + 1 < argc) project = argv[++i];
+    else if (!strcmp(argv[i], "--off") && argc == 1) sw = 1;
+    else if (!strcmp(argv[i], "--on") && argc == 1) sw = 2;
+    else die("usage: ctx invariants [--project P] | --off | --on");
+  }
+  sqlite3 *db = ctx_open();
+  if (sw) {
+    db_exec(db, sw == 1 ? "INSERT OR REPLACE INTO ctx_meta(key, value) VALUES ('invariants', 'off')" : "DELETE FROM ctx_meta WHERE key = 'invariants'");
+    puts(sw == 1 ? "invariants are off: ticket show, claim, ctx invariants and the session and subagent hooks give none; ctx invariants --on turns them back on"
+                 : "invariants are on");
+    sqlite3_close(db);
+    return 0;
+  }
+  if (!db_int(db, "SELECT" INVARIANTS_ON)) fputs("ctx: invariants are off; turn them on with: ctx invariants --on\n", stderr);
+  char *proj = project ? dup_text((const unsigned char *)project) : current_project(db);
+  invariants_print(db, "brief", proj, 0);
+  free(proj);
+  sqlite3_close(db);
+  return 0;
+}
+
 static int cmd_rules(int argc, char **argv) {
   if (argc >= 1 && !strcmp(argv[0], "offer")) return rules_offer();
   sqlite3 *db = ctx_open();
@@ -17466,6 +17685,30 @@ static int cmd_rules(int argc, char **argv) {
     sqlite3_close(db);
     return 0;
   }
+  if (argc >= 1 && !strcmp(argv[0], "mark")) { /* a rule becomes an invariant of its project, or a rule again */
+    if (argc != 3 || (strcmp(argv[2], "--invariant") && strcmp(argv[2], "--no-invariant"))) die("usage: ctx rules mark KEY --invariant | --no-invariant");
+    int on = !strcmp(argv[2], "--invariant");
+    char *key = rule_resolve(db, argv[1]), *project = NULL;
+    if (!key) die("no rule %s", argv[1]);
+    if (strncmp(key, "manual:", 7)) die("%s is read from %s, which would mark it again on every import; only a rule from ctx remember can be an invariant", argv[1], key);
+    sqlite3_stmt *q = db_prepare(db, "SELECT project FROM ctx_doc WHERE kind = 'rule' AND name = ?1");
+    sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW) project = dup_text(sqlite3_column_text(q, 0));
+    sqlite3_finalize(q);
+    if (!project) die("no rule %s", argv[1]);
+    open_private(db);
+    db_exec(db, "SELECT fsl_use('repo:me')");
+    db_exec(db, "BEGIN IMMEDIATE");
+    if (on) invariant_room(db, project, key);
+    if (!rule_resave_kind(db, key, NULL, on ? "invariant" : "", 0, NULL, NULL, NULL)) die("no rule %s", argv[1]);
+    db_exec(db, "COMMIT");
+    rules_index(db);
+    printf("%s is %s of %s\n", argv[1], on ? "an invariant" : "a rule", project);
+    free(project);
+    free(key);
+    sqlite3_close(db);
+    return 0;
+  }
   if (argc >= 1 && !strcmp(argv[0], "move")) {
     if (argc != 4 || strcmp(argv[2], "--project")) die("usage: ctx rules move KEY --project P (a project ctx knows, or '*' for every project)");
     char *key = rule_resolve(db, argv[1]), to[200];
@@ -17481,9 +17724,17 @@ static int cmd_rules(int argc, char **argv) {
     sqlite3_finalize(q);
     if (!from) die("no rule %s", argv[1]);
     if (!strcmp(from, to)) die("%s is already for %s", argv[1], !strcmp(to, "*") ? "every project" : to);
+    q = db_prepare(db, "SELECT " IS_INVARIANT("?1"));
+    sqlite3_bind_text(q, 1, key, -1, SQLITE_STATIC);
+    int invariant = sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0);
+    sqlite3_finalize(q);
+    if (invariant && !strcmp(to, "*"))
+      die("%s is an invariant of %s, and an invariant holds for one project; to make it a rule for every project, first run: ctx rules mark %s --no-invariant",
+          argv[1], from, argv[1]);
     open_private(db);
     db_exec(db, "SELECT fsl_use('repo:me')");
     db_exec(db, "BEGIN IMMEDIATE");
+    if (invariant) invariant_room(db, to, key);
     if (!rule_resave(db, key, to, 0, NULL, NULL, NULL)) die("no rule %s", argv[1]);
     db_exec(db, "COMMIT");
     rules_index(db);
@@ -17511,15 +17762,15 @@ static int cmd_rules(int argc, char **argv) {
   char *proj = project ? dup_text((const unsigned char *)project) : current_project(db);
   sqlite3_stmt *q = db_prepare(db,
       "SELECT CASE WHEN name GLOB 'manual:*' THEN substr(name, 8) ELSE replace(name, rtrim(name, replace(name, '/', '')), '') END,"
-      " project, coalesce(status, ''), title"
+      " project, coalesce(status, ''), title, " IS_INVARIANT("name")
       " FROM ctx_doc WHERE kind = 'rule' AND (?1 OR status IS NULL) AND (?2 OR project IN (?3, '*'))"
       " ORDER BY project = '*', project, name");
   sqlite3_bind_int(q, 1, all);
   sqlite3_bind_int(q, 2, all && !project);
   sqlite3_bind_text(q, 3, proj, -1, SQLITE_STATIC);
   while (sqlite3_step(q) == SQLITE_ROW)
-    printf("%s  %s%s%s  %s\n", sqlite3_column_text(q, 0), sqlite3_column_text(q, 1), *sqlite3_column_text(q, 2) ? " " : "",
-           sqlite3_column_text(q, 2), sqlite3_column_text(q, 3));
+    printf("%s  %s%s%s%s  %s\n", sqlite3_column_text(q, 0), sqlite3_column_text(q, 1), *sqlite3_column_text(q, 2) ? " " : "",
+           sqlite3_column_text(q, 2), sqlite3_column_int(q, 4) ? " invariant" : "", sqlite3_column_text(q, 3));
   sqlite3_finalize(q);
   q = db_prepare(db, "SELECT p.project, " PROPOSAL_LINE("p.") ", " PROPOSAL_SAID_TIMES("p.") ", " PROPOSAL_LAPSES("p.")
                      " FROM ctx_rule_proposal p WHERE " PROPOSAL_TENTATIVE("p.") " AND (?1 OR p.project IN (?2, '*')) ORDER BY p.project, p.id");
@@ -19880,7 +20131,8 @@ static int usage(void) {
         "       ctx usage [--hours N | --days N] [--by session|project|harness|model|account] | collect [--for SECONDS] | handoff [--recompute] | limits-in\n"
         "       ctx doctor\n"
         "       ctx migrate down VERSION [--yes]\n"
-        "       ctx remember TEXT [--project P | --global] [--until DATE] [--from TURN]\n"
+        "       ctx remember TEXT [--project P | --global] [--until DATE] [--from TURN] [--invariant]\n"
+        "       ctx invariants [--project P] | --off | --on\n"
         "       ctx handoff TEXT... | -\n"
         "       ctx decisions [--open] [--all] [--limit N]\n"
         "       ctx page [--open] [--out FILE]\n"
@@ -19890,7 +20142,7 @@ static int usage(void) {
         "       ctx forget [SESSION | --project P]\n"
         "       ctx artifacts [--all] [--limit N] [WORDS...] | show URL | keep\n"
         "       ctx rules [--all] [--project P] | import | retire KEY --reason WHY [--by KEY] | offer\n"
-        "       ctx rules show KEY | move KEY --project P | scope [--judge]\n"
+        "       ctx rules show KEY | move KEY --project P | mark KEY --invariant | --no-invariant | scope [--judge]\n"
         "       ctx rules proposed [--all] | accept N [--text TEXT] [--until DATE] | reject N\n"
         "       ctx rules classifier [CMD | --off] | propose [--limit N] | candidates [--limit N] | prompt | suggest TURN TEXT\n"
         "       ctx rules judge-with [CMD | --off] | judge [--limit N] | keep KEY | review [--limit N] [--done]\n"
@@ -19937,6 +20189,7 @@ static int run(int argc, char **argv) {
   if (argc >= 2 && !strcmp(argv[1], "stats")) return cmd_stats(argc - 2, argv + 2);
   if (argc >= 2 && !strcmp(argv[1], "repeats")) return cmd_repeats(argc - 2, argv + 2);
   if (argc >= 3 && !strcmp(argv[1], "remember")) return cmd_remember(argc - 2, argv + 2);
+  if (argc >= 2 && !strcmp(argv[1], "invariants")) return cmd_invariants(argc - 2, argv + 2);
   if (argc >= 3 && !strcmp(argv[1], "handoff")) return cmd_handoff(argc - 2, argv + 2);
   if (argc >= 2 && !strcmp(argv[1], "decisions")) return cmd_decisions(argc - 2, argv + 2);
   if (argc == 3 && !strcmp(argv[1], "docs") && !strcmp(argv[2], "nudge")) return cmd_docs_nudge();

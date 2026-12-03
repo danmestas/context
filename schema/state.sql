@@ -282,6 +282,25 @@ CREATE TABLE IF NOT EXISTS ctx_ticket_watch(
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS ctx_ticket_watch_waiting ON ctx_ticket_watch(session) WHERE delivered_at IS NULL;
 
+-- Invariants: the rules from ctx remember that must hold in any work on their project, kept as
+-- rules whose technote says `kind: invariant`. This lists their keys, rebuilt with the rule index,
+-- so a hook can find them without reading technotes.
+CREATE TABLE IF NOT EXISTS ctx_invariant(
+  key TEXT PRIMARY KEY
+) STRICT, WITHOUT ROWID;
+
+-- Each time ctx gave a project's invariants to someone, so the feature can be judged worth
+-- keeping: via is show, claim, brief, session or subagent; n how many; us the microseconds it
+-- added. Kept 30 days.
+CREATE TABLE IF NOT EXISTS ctx_invariant_served(
+  at      TEXT NOT NULL,
+  via     TEXT NOT NULL,
+  project TEXT NOT NULL,
+  session TEXT NOT NULL,
+  n       INTEGER NOT NULL,
+  us      INTEGER NOT NULL
+) STRICT;
+
 -- What the automatic judge (`ctx rules auto CMD`) decided about a proposal on the person's
 -- behalf: serve leaves it open and offers it as a tentative rule; covered, setup and not
 -- reject it. undone = 1 once the person reversed it with `ctx rules undo N`; an undone
