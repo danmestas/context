@@ -34,7 +34,7 @@
 #include "migrate.h"
 
 #define CTX_VERSION "0.0.1"
-#define CTX_USER_VERSION 27    /* PRAGMA user_version once initialized */
+#define CTX_USER_VERSION 28    /* PRAGMA user_version once initialized */
 #define CTX_DERIVED_VERSION 7 /* raise when schema/index.sql changes; ctx then rebuilds */
 
 /* A tool's output is kept up to this size at each end; the middle is cut. */
@@ -1319,8 +1319,10 @@ static void usage_after_archive(sqlite3 *db, const char *path);
 /* A scan's share of time for usage: its lock keeps the archive waiting, so a first collection of
  * a large history is spread over several scans, each going on where the last stopped. */
 #define USAGE_SCAN_MS (180 * 1000)
+#define REVIEW_SCAN_MS (60 * 1000) /* the review ledger's share, likewise */
 
 static void usage_scan(sqlite3 *db, int say, long budget_ms);
+static void review_scan(sqlite3 *db, long budget_ms);
 static void handoff_compute_daily(sqlite3 *db);
 static char *handoff_warn(sqlite3 *db, const char *session, const char *transcript, buf *note);
 static void usage_brief(sqlite3 *db, buf *out);
@@ -3477,6 +3479,26 @@ static void doctor_invariants(sqlite3 *db, time_t now) {
   printf("%-10s%s %s\n", "ok", "invariants", line);
 }
 
+/* What the review ledger holds, as one doctor line: reports, projects, how many were read in full and
+ * how many came in the last 30 days. Nothing is said by an archive that never had one. */
+static void doctor_review(sqlite3 *db, time_t now) {
+  sqlite3_stmt *q = NULL;
+  if (!db || sqlite3_prepare_v2(db, "SELECT (SELECT count(*) FROM ctx_meta WHERE key = 'review' AND value = 'off'), count(*), count(DISTINCT project),"
+                                    " coalesce(sum(form = 'full'), 0), coalesce(sum(julianday(at) >= julianday(?1, 'unixepoch', '-30 days')), 0) FROM ctx_review",
+                                -1, &q, NULL) != SQLITE_OK) {
+    sqlite3_finalize(q);
+    return;
+  }
+  sqlite3_bind_int64(q, 1, (sqlite3_int64)now);
+  long v[5] = {0};
+  if (sqlite3_step(q) == SQLITE_ROW)
+    for (int i = 0; i < 5; i++) v[i] = (long)sqlite3_column_int64(q, i);
+  sqlite3_finalize(q);
+  if (!v[0] && !v[1]) return;
+  printf("%-10s%-8s%s%ld report%s from %ld project%s, %ld read in full; %ld in the last 30 days\n", "ok", "review", v[0] ? "off (ctx review --on); " : "", v[1],
+         v[1] == 1 ? "" : "s", v[2], v[2] == 1 ? "" : "s", v[3], v[4]);
+}
+
 /* ctx doctor: problems first, then what is being watched, then what is fine, in plain words.
  * Exits 1 while any problem is open. Reads the tables and the scan stamp, nothing else. */
 static int cmd_doctor(void) {
@@ -3544,6 +3566,7 @@ static int cmd_doctor(void) {
   }
   doctor_wake(db, now);
   doctor_invariants(db, now);
+  doctor_review(db, now);
   sqlite3_close(db);
   if (!open) puts("No problems.");
   else printf("%ld problem%s.\n", open, open == 1 ? "" : "s");
@@ -4706,6 +4729,7 @@ static int cmd_scan(const char *root_arg) {
   if (!root_arg || strcmp(root_arg, "--pic")) findings_run(db); /* not for a pic hook's quick scan */
   if (!root_arg) {
     usage_scan(db, 0, USAGE_SCAN_MS); /* every harness's new responses; a scan of one folder is about turns */
+    review_scan(db, REVIEW_SCAN_MS); /* what reviewers returned, from their reports */
     /* incrementally merge FTS5 segments so search stays fast without blocking a scan */
     sqlite3_exec(db, "INSERT INTO ctx_chunk_fts(ctx_chunk_fts, rank) VALUES('merge', 500)", NULL, NULL, NULL);
   }
@@ -10038,6 +10062,13 @@ static int cmd_artifacts(int argc, char **argv) {
 static void usage_unexclude(sqlite3 *db) {
   db_exec(db, "DELETE FROM ctx_usage WHERE folder IS NOT NULL AND EXISTS (SELECT 1 FROM ctx_exclude x"
               " WHERE ctx_usage.folder = x.slug OR substr(ctx_usage.folder, 1, length(x.slug) + 1) = x.slug || '-')");
+  /* and the reviewers' reports read from them */
+  db_exec(db, "DELETE FROM ctx_review_finding WHERE review IN (SELECT r.id FROM ctx_review r JOIN ctx_exclude x"
+              " ON r.folder = x.slug OR substr(r.folder, 1, length(x.slug) + 1) = x.slug || '-')");
+  db_exec(db, "DELETE FROM ctx_review WHERE EXISTS (SELECT 1 FROM ctx_exclude x"
+              " WHERE ctx_review.folder = x.slug OR substr(ctx_review.folder, 1, length(x.slug) + 1) = x.slug || '-')");
+  db_exec(db, "DELETE FROM ctx_review_read WHERE EXISTS (SELECT 1 FROM ctx_exclude x"
+              " WHERE ctx_review_read.folder = x.slug OR substr(ctx_review_read.folder, 1, length(x.slug) + 1) = x.slug || '-')");
 }
 
 static int usage(void);
@@ -10142,7 +10173,7 @@ static int cmd_exclude(int argc, char **argv) {
       sqlite3_finalize(q);
       if (!sqlite3_changes(db)) die("project %s was not excluded", name);
       db_exec(db, "DELETE FROM ctx_meta WHERE key = 'pic_stamp'"); /* pic's held-back rows come at the next scan */
-      db_exec(db, "DELETE FROM ctx_usage_read"); /* and its spend with the next collection, which reads every record again */
+      db_exec(db, "DELETE FROM ctx_usage_read; DELETE FROM ctx_review_read"); /* and its spend and reviews with the next collection, which reads every record again */
       printf("project %s is no longer excluded\n", name);
     } else {
       q = db_prepare(db, "INSERT OR REPLACE INTO ctx_exclude(dir, slug) SELECT DISTINCT ?1 || f, f FROM (SELECT replace(rtrim(rtrim(path, replace(path, '/', '')), '/'),"
@@ -10196,7 +10227,7 @@ static int cmd_exclude(int argc, char **argv) {
   if (sqlite3_step(q) != SQLITE_DONE) die("%s", sqlite3_errmsg(db));
   sqlite3_finalize(q);
   if (remove && !sqlite3_changes(db)) die("%s was not excluded", given);
-  if (remove) db_exec(db, "DELETE FROM ctx_meta WHERE key = 'pic_stamp'; DELETE FROM ctx_usage_read"); /* held-back rows and spend come at the next scan */
+  if (remove) db_exec(db, "DELETE FROM ctx_meta WHERE key = 'pic_stamp'; DELETE FROM ctx_usage_read; DELETE FROM ctx_review_read"); /* held-back rows, spend and reviews come at the next scan */
   else usage_unexclude(db);
   printf(remove ? "%s is no longer excluded\n" : "excluded %s: its sessions and memory will not be archived\n", given);
   sqlite3_close(db);
@@ -10225,6 +10256,9 @@ static long forget_one(sqlite3 *db, const char *session) {
       "DELETE FROM ctx_doc WHERE kind = 'session' AND name IN (SELECT technote FROM ctx_capture_day WHERE session = ?1)",
       "DELETE FROM ctx_artifact WHERE session = ?1",
       "DELETE FROM ctx_usage WHERE session = ?1 OR parent = ?1", /* its spend, and its subagents' */
+      "DELETE FROM ctx_review_finding WHERE review IN (SELECT id FROM ctx_review WHERE session = ?1 OR parent = ?1)", /* its reviewers' reports */
+      "DELETE FROM ctx_review WHERE session = ?1 OR parent = ?1",
+      "DELETE FROM ctx_review_read WHERE session = ?1 OR parent = ?1", /* and where their transcripts were read to */
       "INSERT OR REPLACE INTO ctx_forgotten(session, at) VALUES (?1, datetime('now'))",
       "DROP TABLE forget_proposals", NULL};
   long turns = 0;
@@ -19038,6 +19072,887 @@ static void usage_scan(sqlite3 *db, int say, long budget_ms) {
   if (say && u.unread) printf("%ld pic responses left out: their usage is in a shape ctx does not read\n", u.unread);
 }
 
+/* The review ledger: what reviewers returned, read from their reports by the hourly scan. A report
+ * is the final message of a round of a subagent's or teammate's transcript that names a verdict; a
+ * round is a prompt and what follows it up to the next. A teammate's final message may be the one
+ * it sent with SendMessage. Its optional lines
+ *   review: PROJECT CHECKIN round N VERDICT
+ *   finding: blocking|nit PATH:LINE CLASS | TEXT
+ * are read when it has them; without them it counts by its verdict word alone. Nothing is judged. */
+#define REVIEW_ON " NOT EXISTS (SELECT 1 FROM ctx_meta WHERE key = 'review' AND value = 'off')"
+
+static const char *const review_verdicts[] = {NULL, "APPROVE", "APPROVE_WITH_NITS", "REQUEST_CHANGES"};
+
+static int review_wordc(unsigned char c) { return c_alnum(c) || c == '_'; }
+
+/* The verdict word at s[i], in any case, with an underscore, hyphen or space between its words: 1
+ * APPROVE, 2 APPROVE_WITH_NITS, 3 REQUEST_CHANGES, 0 none. *len is its length, and *strong says it
+ * is written as a verdict, in capitals or joined, rather than as an everyday word. */
+static int review_tok(const char *s, size_t n, size_t i, size_t *len, int *strong) {
+  static const struct {
+    const char *w[3];
+    int v;
+  } forms[] = {{{"approve", "with", "nits"}, 2}, {{"request", "changes", NULL}, 3}, {{"approve", NULL, NULL}, 1}};
+  if (i >= n || (i && review_wordc((unsigned char)s[i - 1]))) return 0;
+  for (size_t k = 0; k < sizeof forms / sizeof *forms; k++) {
+    size_t p = i;
+    int joined = 0, ok = 1;
+    for (int w = 0; ok && w < 3 && forms[k].w[w]; w++) {
+      if (w) {
+        if (p < n && (s[p] == '_' || s[p] == '-')) joined = 1;
+        else if (p >= n || s[p] != ' ') ok = 0;
+        p++;
+      }
+      if (ok && !at_ci(s, n, p, forms[k].w[w])) ok = 0;
+      if (ok) p += strlen(forms[k].w[w]);
+    }
+    if (!ok || (p < n && review_wordc((unsigned char)s[p])) || (p + 1 < n && s[p] == '-' && c_alnum((unsigned char)s[p + 1]))) continue;
+    int lower = 0;
+    for (size_t j = i; j < p; j++) lower |= s[j] >= 'a' && s[j] <= 'z';
+    *len = p - i;
+    *strong = joined || !lower;
+    return forms[k].v;
+  }
+  return 0;
+}
+
+/* A line with what is quoted blanked, and code spans too unless all they hold is a verdict. */
+static void review_clean(char *c, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    const char *close = c[i] == '`' ? "`" : c[i] == '"' ? "\"" : n - i >= 3 && !memcmp(c + i, "\xe2\x80\x9c", 3) ? "\xe2\x80\x9d" : NULL;
+    if (!close) continue;
+    size_t open = c[i] == '`' || c[i] == '"' ? 1 : 3, j = i + open;
+    while (j < n && (n - j < strlen(close) || memcmp(c + j, close, strlen(close)))) j++;
+    if (j >= n) return;
+    size_t a = i + open, b = j, len;
+    int strong;
+    while (a < b && c[a] == ' ') a++;
+    while (b > a && c[b - 1] == ' ') b--;
+    if (*close == '`' && review_tok(c, b, a, &len, &strong) && a + len == b) c[i] = c[j] = ' ';
+    else memset(c + i, ' ', j + strlen(close) - i);
+    i = j + strlen(close) - 1;
+  }
+}
+
+static int review_wch(char ch) { return c_alnum((unsigned char)ch) || ch == '\''; }
+
+/* Whether c[p] ends a clause: a stop or comma not inside a word or number. */
+static int review_stop(const char *c, size_t n, size_t p) { return c[p] && strchr(".,:;!?", c[p]) && (p + 1 >= n || !c_alnum((unsigned char)c[p + 1])); }
+
+/* The kth word before position i, or after it for after, within the clause, lower-cased. */
+static int review_near(const char *c, size_t n, size_t i, int k, int after, char w[16]) {
+  size_t p = i;
+  for (int m = 1; m <= k; m++) {
+    while (after ? p < n && !review_wch(c[p]) : p > 0 && !review_wch(c[p - 1])) {
+      if (review_stop(c, n, after ? p : p - 1)) return 0;
+      p += after ? 1 : (size_t)-1;
+    }
+    if (after ? p >= n : p == 0) return 0;
+    size_t a = p;
+    while (after ? p < n && review_wch(c[p]) : p > 0 && review_wch(c[p - 1])) p += after ? 1 : (size_t)-1;
+    if (m == k) {
+      size_t from = after ? a : p, len = (after ? p : a) - from;
+      if (len > 15) len = 15;
+      for (size_t t = 0; t < len; t++) w[t] = (char)tolower((unsigned char)c[from + t]);
+      w[len] = 0;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int review_in(const char *w, const char *const *list) {
+  for (int i = 0; list[i]; i++)
+    if (!strcmp(w, list[i])) return 1;
+  return 0;
+}
+
+/* Whether the verdict word at c[i] is not given: negated or a condition, one of a list of
+ * choices, or, unless on a Verdict line, a thing talked about rather than said. */
+static int review_skip(const char *c, size_t n, size_t i, size_t len, int verdict_line) {
+  static const char *const negated[] = {"not", "never", "no", "cannot", "can't", "won't", "wouldn't", "don't", "doesn't", "didn't", "isn't",
+                                        "couldn't", "shouldn't", "without", "before", "until", "unless", "once", "if", NULL},
+                           *const conditions[] = {"if", "once", "until", "unless", "when", "after", "provided", "pending", NULL},
+                           *const objects[] = {"a", "an", "the", "any", "its", "their", "for", "to", "returned", "gave", "give", "received", "receive", "awaiting",
+                                        "await", "said", "says", "be", "as", "of", "between", "or", "nor", "either", "whether", "my", "your",
+                                        "his", "her", "our", NULL},
+                           *const subjects[] = {"would", "could", "should", "might", "needs", "need", "requires", "require", "means", "verdict", "verdicts",
+                                         "finding", "findings", "feedback", "review", "reviews", "round", "rounds", "item", "items", "from", "by",
+                                         "or", "nor", "rule", "rules", "bar", NULL};
+  char w[16];
+  size_t a = i, b = i + len;
+  while (a > 0 && (c[a - 1] == ' ' || c[a - 1] == '*')) a--;
+  while (b < n && (c[b] == ' ' || c[b] == '*')) b++;
+  if ((a > 0 && (c[a - 1] == '/' || c[a - 1] == '|')) || (b < n && (c[b] == '/' || c[b] == '|'))) return 1;
+  for (int k = 1; k <= 3; k++)
+    if (review_near(c, n, i, k, 0, w) && review_in(w, negated)) return 1;
+  for (int k = 1; k <= 2; k++)
+    if (review_near(c, n, i + len, k, 1, w) && review_in(w, conditions)) return 1;
+  if (verdict_line) return 0;
+  if (review_near(c, n, i, 1, 0, w) && (review_in(w, objects) || (strlen(w) > 2 && !strcmp(w + strlen(w) - 2, "'s")))) return 1;
+  if (review_near(c, n, i + len, 1, 1, w) && review_in(w, subjects)) return 1;
+  if (b < n && c[b] == ',') { /* the first of a list */
+    size_t p = b + 1, l;
+    int s;
+    while (p < n && (c[p] == ' ' || c[p] == '*')) p++;
+    if (review_tok(c, n, p, &l, &s)) return 1;
+  }
+  return 0;
+}
+
+/* The verdict a cleaned line names at each level: 3 a Verdict line (the first word after the label,
+ * the gravest for Verdicts), 2 a line that starts with one, 1 one standing on its own. */
+static void review_levels(const char *c, size_t n, int level[4]) {
+  static const char *const quals[] = {"my", "our", "the", "final", "overall", "review", NULL},
+                           *const labels[] = {"verdicts", "verdict", NULL};
+  size_t p = 0, len;
+  int qualified = 0, strong, v;
+  for (int k = 0; k < 3; k++) { /* words qualifying the label */
+    size_t q = p;
+    char w[16];
+    while (q < n && review_wch(c[q])) q++;
+    if (q == p || q - p > 15) break;
+    for (size_t t = p; t < q; t++) w[t - p] = (char)tolower((unsigned char)c[t]);
+    w[q - p] = 0;
+    if (!review_in(w, quals)) break;
+    while (q < n && c[q] == ' ') q++;
+    p = q;
+    qualified = 1;
+  }
+  for (int k = 0; labels[k]; k++) {
+    size_t q = p + strlen(labels[k]);
+    if (!at_ci(c, n, p, labels[k]) || (q < n && review_wch(c[q]))) continue;
+    while (q < n && (c[q] == '*' || c[q] == '`')) q++;
+    while (q < n && c[q] == ' ') q++;
+    int labelled = qualified || (q < n && (c[q] == ':' || c[q] == '-')) || at_ci(c, n, q, "\xe2\x80\x94") || at_ci(c, n, q, "\xe2\x80\x93") ||
+                   ((at_ci(c, n, q, "is") || at_ci(c, n, q, "on")) && (q + 2 >= n || !review_wch(c[q + 2]))) ||
+                   (at_ci(c, n, q, "for") && (q + 3 >= n || !review_wch(c[q + 3])));
+    for (size_t i = q; labelled && i < n; i++)
+      if ((v = review_tok(c, n, i, &len, &strong)) && !review_skip(c, n, i, len, 1)) {
+        if (v > level[3]) level[3] = v;
+        if (k) return; /* one verdict: the first */
+        i += len - 1;
+      }
+    if (labelled && level[3]) return;
+    break;
+  }
+  for (size_t i = 0; i < n; i++)
+    if ((v = review_tok(c, n, i, &len, &strong))) {
+      if (!review_skip(c, n, i, len, 0)) {
+        size_t e = i + len;
+        while (e < n && c[e] == '*') e++;
+        int ends = e >= n || strchr(".:!,;-)", c[e]) || at_ci(c, n, e, "\xe2\x80\x94") || at_ci(c, n, e, "\xe2\x80\x93");
+        if (!i && (strong || ends) && v > level[2]) level[2] = v;
+        else if (strong && v > level[1]) level[1] = v;
+      }
+      i += len - 1;
+    }
+}
+
+typedef struct {
+  char label[10], path[512], cls[128];
+  long line; /* -1: none given */
+  char *text;
+  int block; /* the review line it goes with, -1 none */
+} review_finding;
+
+typedef struct {
+  int verdict, full;
+  long round; /* the review line's, else 0 */
+  long unparsed;
+  char project[256], checkin[128];
+  review_finding *f;
+  size_t nf;
+} review_report;
+
+static void review_report_free(review_report *r) {
+  for (size_t i = 0; i < r->nf; i++) free(r->f[i].text);
+  free(r->f);
+  memset(r, 0, sizeof *r);
+}
+
+/* The next space-separated token of [*p, end), moved past; its length, 0 at the end. */
+static size_t review_token(const char **p, const char *end, const char **tok) {
+  while (*p < end && (**p == ' ' || **p == '\t')) (*p)++;
+  *tok = *p;
+  while (*p < end && **p != ' ' && **p != '\t') (*p)++;
+  return (size_t)(*p - *tok);
+}
+
+/* One finding: line, from past its label: blocking|nit PATH[:LINE] CLASS | TEXT, where the path may
+ * hold spaces. 0 when it cannot be read. */
+static int review_finding_line(const char *p, const char *end, review_report *r) {
+  const char *lab, *bar = memchr(p, '|', (size_t)(end - p));
+  size_t nl = review_token(&p, end, &lab);
+  int is_b = nl == 8 && !memcmp(lab, "blocking", 8), is_n = nl == 3 && !memcmp(lab, "nit", 3);
+  if (!(is_b || is_n) || !bar || bar < p) return 0;
+  const char *where = p, *ce = bar;
+  while (where < ce && (*where == ' ' || *where == '\t')) where++;
+  while (ce > where && (ce[-1] == ' ' || ce[-1] == '\t')) ce--;
+  const char *cls = ce;
+  while (cls > where && cls[-1] != ' ' && cls[-1] != '\t') cls--;
+  const char *we = cls;
+  while (we > where && (we[-1] == ' ' || we[-1] == '\t')) we--;
+  size_t nw = (size_t)(we - where), nc = (size_t)(ce - cls);
+  if (!nw || nw >= 512 || !nc || nc >= 128) return 0;
+  const char *t = bar + 1;
+  while (t < end && (*t == ' ' || *t == '\t')) t++;
+  review_finding *f = realloc(r->f, (r->nf + 1) * sizeof *r->f);
+  if (!f) die("out of memory");
+  r->f = f;
+  f = &r->f[r->nf++];
+  snprintf(f->label, sizeof f->label, "%s", is_b ? "blocking" : "nit");
+  snprintf(f->cls, sizeof f->cls, "%.*s", (int)nc, cls);
+  f->line = -1;
+  size_t colon = nw;
+  while (colon > 0 && where[colon - 1] != ':') colon--;
+  int digits = colon > 1 && colon < nw;
+  for (size_t i = colon; digits && i < nw; i++) digits = where[i] >= '0' && where[i] <= '9';
+  if (digits) {
+    f->line = strtol(where + colon, NULL, 10);
+    nw = colon - 1;
+  }
+  snprintf(f->path, sizeof f->path, "%.*s", (int)nw, where);
+  f->text = malloc((size_t)(end - t) + 1);
+  if (!f->text) die("out of memory");
+  memcpy(f->text, t, (size_t)(end - t));
+  f->text[end - t] = 0;
+  return 1;
+}
+
+/* A report's lines, and its verdict: the review line's; else the Verdict line's; else that of a line
+ * starting with one; else one standing on its own. More than one at a level gives the gravest.
+ * Code blocks and quoted lines name no verdict. A review line in plain text is the report's own, the
+ * last if there are several; one in a code block counts only when every fenced one agrees and the
+ * report's own words do not contradict it, since a fenced line may be an example or an earlier
+ * round's. Quoted lines are never read. A finding goes with the review line before it, or the
+ * first after it, and only the chosen review line's findings count. */
+typedef struct {
+  int fenced, verdict;
+  long round;
+  char project[256], checkin[128];
+} review_line;
+
+static int review_parse(const char *s, review_report *r) {
+  memset(r, 0, sizeof *r);
+  size_t n = strlen(s);
+  int level[4] = {0}, fence = 0;
+  char *c = NULL;
+  size_t cap = 0, nrv = 0;
+  review_line *rv = NULL;
+  long *unread = NULL; /* finding lines not read, by the review line they go with, from -1 */
+  for (const char *l = s; l < s + n;) {
+    const char *end = memchr(l, '\n', (size_t)(s + n - l));
+    if (!end) end = s + n;
+    const char *next = end < s + n ? end + 1 : end;
+    while (l < end && (*l == ' ' || *l == '\t')) l++;
+    if (end - l >= 3 && (!memcmp(l, "```", 3) || !memcmp(l, "~~~", 3))) fence = !fence, l = end; /* the fence line itself */
+    if (!fence && l < end && *l == '>') { /* quoted: someone else's words */
+      l = next;
+      continue;
+    }
+    while (end > l && strchr(" \t\r*`", end[-1])) end--; /* markup closing the line */
+    while (l < end && strchr(" \t-*>`#", *l)) l++;     /* and opening it, with a list number */
+    const char *num = l;
+    while (num < end && *num >= '0' && *num <= '9') num++;
+    if (num > l && num < end && (*num == '.' || *num == ')'))
+      for (l = num + 1; l < end && strchr(" \t*`", *l);) l++;
+    const char *t;
+    if (end - l > 7 && !memcmp(l, "review:", 7)) {
+      const char *p = l + 7, *tk[5];
+      while (p < end && strchr("*`", *p)) p++; /* a label in bold or code */
+      size_t len[5];
+      int k = 0;
+      while (k < 5 && (len[k] = review_token(&p, end, &tk[k]))) k++;
+      char nb[16];
+      snprintf(nb, sizeof nb, "%.*s", k >= 4 && len[3] < sizeof nb ? (int)len[3] : 0, k >= 4 ? tk[3] : "");
+      char *stop = NULL;
+      long round = strtol(nb, &stop, 10);
+      int v = 0;
+      for (int i = 1; k == 5 && i <= 3; i++)
+        if (len[4] == strlen(review_verdicts[i]) && !memcmp(tk[4], review_verdicts[i], len[4])) v = i;
+      if (k == 5 && review_token(&p, end, &t) == 0 && len[2] == 5 && !memcmp(tk[2], "round", 5) && *nb && !*stop && round > 0 && v &&
+          len[0] < sizeof rv->project && len[1] < sizeof rv->checkin) {
+        review_line *g = realloc(rv, (nrv + 1) * sizeof *rv);
+        long *u = realloc(unread, (nrv + 2) * sizeof *unread);
+        if (!g || !u) die("out of memory");
+        rv = g;
+        unread = u;
+        if (!nrv) unread[0] = 0;
+        unread[nrv + 1] = 0;
+        rv[nrv] = (review_line){.fenced = fence, .verdict = v, .round = round};
+        snprintf(rv[nrv].project, sizeof rv[nrv].project, "%.*s", (int)len[0], tk[0]);
+        snprintf(rv[nrv].checkin, sizeof rv[nrv].checkin, "%.*s", (int)len[1], tk[1]);
+        if (!nrv) { /* findings given before the first review line go with it */
+          for (size_t i = 0; i < r->nf; i++) r->f[i].block = 0;
+          unread[1] = r->unparsed;
+          r->unparsed = 0;
+        }
+        nrv++;
+      }
+    } else if (end - l > 8 && !memcmp(l, "finding:", 8)) {
+      const char *p = l + 8;
+      while (p < end && strchr("*`", *p)) p++;
+      if (review_finding_line(p, end, r)) r->f[r->nf - 1].block = nrv ? (int)nrv - 1 : -1;
+      else if (nrv) unread[nrv]++;
+      else r->unparsed++;
+    } else if (!fence && end > l) {
+      size_t m = (size_t)(end - l);
+      if (m + 1 > cap) {
+        char *g = realloc(c, cap = m + 1);
+        if (!g) die("out of memory");
+        c = g;
+      }
+      memcpy(c, l, m);
+      review_clean(c, m);
+      review_levels(c, m, level);
+    }
+    l = next;
+  }
+  free(c);
+  int own = level[3] ? level[3] : level[2] ? level[2] : level[1], chosen = -1;
+  for (size_t i = 0; i < nrv; i++)
+    if (!rv[i].fenced) chosen = (int)i;
+  if (chosen < 0 && nrv) {
+    int agree = 1;
+    for (size_t i = 1; i < nrv; i++)
+      agree &= rv[i].verdict == rv[0].verdict && rv[i].round == rv[0].round && !strcmp(rv[i].project, rv[0].project) && !strcmp(rv[i].checkin, rv[0].checkin);
+    if (agree && (!own || own == rv[0].verdict)) chosen = (int)nrv - 1;
+  }
+  if (chosen >= 0) {
+    r->full = 1;
+    r->verdict = rv[chosen].verdict;
+    r->round = rv[chosen].round;
+    snprintf(r->project, sizeof r->project, "%s", rv[chosen].project);
+    snprintf(r->checkin, sizeof r->checkin, "%s", rv[chosen].checkin);
+    r->unparsed = unread[chosen + 1];
+  } else r->verdict = own;
+  size_t kept = 0;
+  for (size_t i = 0; i < r->nf; i++) {
+    if (r->f[i].block == chosen) r->f[kept++] = r->f[i];
+    else free(r->f[i].text);
+  }
+  r->nf = kept;
+  free(rv);
+  free(unread);
+  return r->verdict;
+}
+
+static int review_verdict(const char *s) {
+  review_report r;
+  int v = s ? review_parse(s, &r) : 0;
+  if (s) review_report_free(&r);
+  return v;
+}
+
+static int review_has(const char *s, size_t n, const char *const *words) {
+  for (size_t i = 0; i < n; i++)
+    if (!i || !c_alnum((unsigned char)s[i - 1]))
+      for (int k = 0; words[k]; k++)
+        if (at_ci(s, n, i, words[k])) return 1;
+  return 0;
+}
+
+/* Whether a prompt after the first starts a round of its own: not when it only asks for the rest of
+ * a report, how the work stands, or a question about it, unless it also brings changes to look at.
+ * And the round it names: the largest "round N", at least 2 for a re-review. */
+static int review_asks(const char *s, long *round) {
+  static const char *const more[] = {"rest of your", "rest of the", "truncated", "cut off", "remainder", "status check",
+                                     "being continued from a previous conversation", NULL},
+                           *const changes[] = {"re-review", "rereview", "review again", "again", "fix", "address", "correct", "pushed", "new tip",
+                                               "second pass", "second review", NULL};
+  size_t n = strlen(s), e = n;
+  *round = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (i && c_alnum((unsigned char)s[i - 1])) continue;
+    if ((at_ci(s, n, i, "re-review") || at_ci(s, n, i, "rereview")) && *round < 2) *round = 2;
+    if (at_ci(s, n, i, "round ") && i + 6 < n && s[i + 6] >= '1' && s[i + 6] <= '9') {
+      long v = strtol(s + i + 6, NULL, 10);
+      if (v > *round && v < 1000) *round = v;
+    }
+  }
+  for (;;) { /* the end of what it says, past any closing tag */
+    while (e > 0 && isspace((unsigned char)s[e - 1])) e--;
+    if (!e || s[e - 1] != '>') break;
+    size_t o = e;
+    while (o > 0 && s[o - 1] != '<') o--;
+    if (!o || s[o] != '/') break;
+    e = o - 1;
+  }
+  int question = e > 0 && s[e - 1] == '?';
+  return !((question || review_has(s, n, more)) && !review_has(s, n, changes));
+}
+
+/* A round's final message so far: the last text, and the last message sent with SendMessage, each
+ * the last that names a verdict if one does, with where each is in the transcript. */
+typedef struct {
+  char *text, *sent, text_at[40], sent_at[40], cwd[1024];
+  long long text_off, sent_off; /* -1: none */
+  int later;                    /* the sent message came after the text */
+  int text_v, sent_v;           /* the verdicts they name */
+  int cont;                     /* a later prompt only continued it: it keeps the report it has */
+  long pround;                  /* the round its prompt names, else 0 */
+} review_round;
+
+static void review_round_clear(review_round *o) {
+  free(o->text);
+  free(o->sent);
+  memset(o, 0, sizeof *o);
+  o->text_off = o->sent_off = -1;
+}
+
+/* The round's report: the later of its text and sent message that names a verdict. */
+static const char *review_final(const review_round *o, const char **at) {
+  int t = o->text_v != 0, s = o->sent_v != 0;
+  if (s && (o->later || !t)) {
+    *at = o->sent_at;
+    return o->sent;
+  }
+  *at = o->text_at;
+  return t ? o->text : NULL;
+}
+
+typedef struct {
+  sqlite3_stmt *line, *pos, *setpos, *put, *drop_f, *drop, *put_f, *trim_f, *after_f, *after;
+  struct timespec until;
+  long files, reports;
+  int stopped;
+} review_ctx;
+
+static void review_prepare(sqlite3 *db, review_ctx *r) {
+  memset(r, 0, sizeof *r);
+  /* type, whether it is a prompt, time, cwd, the text blocks, the last message sent; a tool's output
+   * never matters. The harness's own text is no prompt, except a coordinator's message to a teammate. */
+  r->line = db_prepare(db, "SELECT ?1 ->> '$.type', coalesce(?1 ->> '$.isMeta', 0) = 0 OR ?1 ->> '$.origin.kind' IS 'coordinator', ?1 ->> '$.timestamp', ?1 ->> '$.cwd',"
+                           " CASE json_type(?1, '$.message.content') WHEN 'text' THEN ?1 ->> '$.message.content' WHEN 'array' THEN"
+                           "  (SELECT group_concat(CASE WHEN type = 'object' THEN CASE WHEN value ->> '$.type' = 'text' THEN value ->> '$.text' END END, char(10))"
+                           "   FROM json_each(?1, '$.message.content')) END,"
+                           " CASE json_type(?1, '$.message.content') WHEN 'array' THEN"
+                           "  (SELECT m FROM (SELECT key, CASE WHEN type = 'object' THEN CASE WHEN value ->> '$.type' = 'tool_use' AND value ->> '$.name' = 'SendMessage'"
+                           "   AND json_type(value, '$.input.message') = 'text' THEN value ->> '$.input.message' END END AS m FROM json_each(?1, '$.message.content'))"
+                           "   WHERE m IS NOT NULL ORDER BY key DESC LIMIT 1) END"
+                           " WHERE json_valid(?1)");
+  r->pos = db_prepare(db, "SELECT offset, turn, coalesce(state ->> '$.text', -1), coalesce(state ->> '$.sent', -1), state ->> '$.cwd',"
+                          " coalesce(state ->> '$.later', 0), coalesce(state ->> '$.cont', 0), coalesce(state ->> '$.round', 0), state ->> '$.head', state ->> '$.mtime'"
+                          " FROM ctx_review_read WHERE path = ?1");
+  r->setpos = db_prepare(db, "INSERT OR REPLACE INTO ctx_review_read(path, folder, parent, session, offset, turn, state)"
+                             " VALUES (?1, ?2, ?3, ?4, ?5, ?6, json_object('text', ?7, 'sent', ?8, 'cwd', ?9, 'later', ?10, 'cont', ?11, 'round', ?12,"
+                             "  'head', ?13, 'mtime', ?14))");
+  r->put = db_prepare(db, "INSERT INTO ctx_review(harness, session, parent, turn, folder, project, checkin, round, verdict, form, blocking, nits, at, unparsed)"
+                          " VALUES ('claude', ?1, ?2, ?3, ?4, ?5, ?6,"
+                          "  coalesce(?7, max(?14, (SELECT count(*) + 1 FROM ctx_review WHERE harness = 'claude' AND session = ?1 AND parent = ?2 AND turn < ?3))),"
+                          "  ?8, ?9, ?10, ?11, ?12, ?13)"
+                          " ON CONFLICT (harness, session, parent, turn) DO UPDATE SET folder = excluded.folder, project = excluded.project,"
+                          "  checkin = excluded.checkin, round = excluded.round, verdict = excluded.verdict, form = excluded.form,"
+                          "  blocking = excluded.blocking, nits = excluded.nits, at = excluded.at, unparsed = excluded.unparsed"
+                          " RETURNING id");
+  r->drop_f = db_prepare(db, "DELETE FROM ctx_review_finding WHERE review IN (SELECT id FROM ctx_review WHERE harness = 'claude' AND session = ?1 AND parent = ?2 AND turn = ?3)");
+  r->drop = db_prepare(db, "DELETE FROM ctx_review WHERE harness = 'claude' AND session = ?1 AND parent = ?2 AND turn = ?3");
+  /* rounds a transcript no longer has, when it was rewritten */
+  r->after_f = db_prepare(db, "DELETE FROM ctx_review_finding WHERE review IN (SELECT id FROM ctx_review WHERE harness = 'claude' AND session = ?1 AND parent = ?2 AND turn > ?3)");
+  r->after = db_prepare(db, "DELETE FROM ctx_review WHERE harness = 'claude' AND session = ?1 AND parent = ?2 AND turn > ?3");
+  /* a finding already confirmed stays so while its line is unchanged in place */
+  r->put_f = db_prepare(db, "INSERT INTO ctx_review_finding(review, n, label, path, line, class, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                            " ON CONFLICT (review, n) DO UPDATE SET confirmed = CASE WHEN (label, path, line, class, text) IS"
+                            "  (excluded.label, excluded.path, excluded.line, excluded.class, excluded.text) THEN confirmed END,"
+                            "  label = excluded.label, path = excluded.path, line = excluded.line, class = excluded.class, text = excluded.text");
+  r->trim_f = db_prepare(db, "DELETE FROM ctx_review_finding WHERE review = ?1 AND n >= ?2");
+}
+
+static void review_finish(review_ctx *r) {
+  sqlite3_stmt *qs[] = {r->line, r->pos, r->setpos, r->put, r->drop_f, r->drop, r->put_f, r->trim_f, r->after_f, r->after};
+  for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) sqlite3_finalize(qs[i]);
+}
+
+static void review_bind3(sqlite3_stmt *q, const char *session, const char *parent, long turn) {
+  sqlite3_bind_text(q, 1, session, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 2, parent, -1, SQLITE_STATIC);
+  sqlite3_bind_int64(q, 3, turn);
+}
+
+static void review_run3(sqlite3 *db, sqlite3_stmt *const *qs, int n, const char *session, const char *parent, long turn) {
+  for (int i = 0; i < n; i++) {
+    review_bind3(qs[i], session, parent, turn);
+    if (sqlite3_step(qs[i]) != SQLITE_DONE) die("%s", sqlite3_errmsg(db));
+    sqlite3_reset(qs[i]);
+  }
+}
+
+/* One round into the ledger, or out of it when its final message names no verdict. What is stored
+ * is redacted first. */
+static void review_record(sqlite3 *db, review_ctx *r, const char *session, const char *parent, const char *folder, long turn, const review_round *o) {
+  const char *at = NULL, *msg = review_final(o, &at);
+  buf clean = {0};
+  if (msg) add_redacted(&clean, msg, strlen(msg));
+  review_report rep;
+  if (!msg || !review_parse(clean.p ? clean.p : "", &rep)) {
+    sqlite3_stmt *qs[2] = {r->drop_f, r->drop};
+    review_run3(db, qs, 2, session, parent, turn);
+    if (msg) review_report_free(&rep);
+    free(clean.p);
+    return;
+  }
+  free(clean.p);
+  char *project = rep.full ? dup_text((const unsigned char *)rep.project) : project_for(db, *o->cwd ? o->cwd : NULL);
+  long blocking = 0, nits = 0;
+  for (size_t i = 0; i < rep.nf; i++) *(strcmp(rep.f[i].label, "nit") ? &blocking : &nits) += 1;
+  sqlite3_stmt *q = r->put;
+  review_bind3(q, session, parent, turn);
+  sqlite3_bind_text(q, 4, folder, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 5, project, -1, SQLITE_STATIC);
+  if (rep.full) {
+    sqlite3_bind_text(q, 6, rep.checkin, -1, SQLITE_STATIC);
+    sqlite3_bind_int64(q, 7, rep.round);
+  }
+  sqlite3_bind_text(q, 8, review_verdicts[rep.verdict], -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 9, rep.full ? "full" : "verdict", -1, SQLITE_STATIC);
+  if ((rep.full || rep.nf) && !rep.unparsed) {
+    sqlite3_bind_int64(q, 10, blocking);
+    sqlite3_bind_int64(q, 11, nits);
+  }
+  sqlite3_bind_text(q, 12, at, -1, SQLITE_STATIC);
+  sqlite3_bind_int64(q, 13, rep.unparsed);
+  sqlite3_bind_int64(q, 14, o->pround);
+  if (sqlite3_step(q) != SQLITE_ROW) die("%s", sqlite3_errmsg(db));
+  sqlite3_int64 id = sqlite3_column_int64(q, 0);
+  sqlite3_reset(q);
+  sqlite3_clear_bindings(q);
+  for (size_t i = 0; i < rep.nf; i++) {
+    sqlite3_stmt *f = r->put_f;
+    sqlite3_bind_int64(f, 1, id);
+    sqlite3_bind_int64(f, 2, (sqlite3_int64)i);
+    sqlite3_bind_text(f, 3, rep.f[i].label, -1, SQLITE_STATIC);
+    sqlite3_bind_text(f, 4, rep.f[i].path, -1, SQLITE_STATIC);
+    if (rep.f[i].line >= 0) sqlite3_bind_int64(f, 5, rep.f[i].line);
+    else sqlite3_bind_null(f, 5);
+    sqlite3_bind_text(f, 6, rep.f[i].cls, -1, SQLITE_STATIC);
+    sqlite3_bind_text(f, 7, rep.f[i].text, -1, SQLITE_STATIC);
+    if (sqlite3_step(f) != SQLITE_DONE) die("%s", sqlite3_errmsg(db));
+    sqlite3_reset(f);
+  }
+  sqlite3_bind_int64(r->trim_f, 1, id);
+  sqlite3_bind_int64(r->trim_f, 2, (sqlite3_int64)rep.nf);
+  if (sqlite3_step(r->trim_f) != SQLITE_DONE) die("%s", sqlite3_errmsg(db));
+  sqlite3_reset(r->trim_f);
+  r->reports++;
+  free(project);
+  review_report_free(&rep);
+}
+
+/* The text or sent message (col 4 or 5 of r->line) of the transcript line at off, with its time. */
+static char *review_line_at(review_ctx *r, FILE *f, long long off, int col, char at[40]) {
+  char *line = NULL, *out = NULL;
+  size_t cap = 0;
+  ssize_t len;
+  if (off < 0 || fseeko(f, (off_t)off, SEEK_SET) != 0 || (len = getline(&line, &cap, f)) <= 0) {
+    free(line);
+    return NULL;
+  }
+  sqlite3_bind_text(r->line, 1, line, (int)len, SQLITE_STATIC);
+  if (sqlite3_step(r->line) == SQLITE_ROW && sqlite3_column_text(r->line, col)) {
+    out = dup_text(sqlite3_column_text(r->line, col));
+    snprintf(at, 40, "%s", sqlite3_column_text(r->line, 2) ? (const char *)sqlite3_column_text(r->line, 2) : "");
+  }
+  sqlite3_reset(r->line);
+  free(line);
+  return out;
+}
+
+/* A subagent's transcript from where the last scan stopped. The rounds it closed and the one still
+ * open go in at once, with the place; the open one is read again as it grows, from where its final
+ * messages are, so no text of them is kept. A transcript whose head changed was rewritten, and is
+ * read again from the start. */
+static void review_file(sqlite3 *db, review_ctx *r, const char *path, const char *session, const char *parent, const char *folder) {
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return;
+  long long off = 0, mtime = mtime_ns(&st);
+  long turn = -1;
+  review_round o;
+  memset(&o, 0, sizeof o);
+  review_round_clear(&o);
+  int fresh = 1;
+  sqlite3_bind_text(r->pos, 1, path, -1, SQLITE_STATIC);
+  if (sqlite3_step(r->pos) == SQLITE_ROW) {
+    off = sqlite3_column_int64(r->pos, 0);
+    turn = (long)sqlite3_column_int64(r->pos, 1);
+    o.text_off = sqlite3_column_int64(r->pos, 2);
+    o.sent_off = sqlite3_column_int64(r->pos, 3);
+    snprintf(o.cwd, sizeof o.cwd, "%s", sqlite3_column_text(r->pos, 4) ? (const char *)sqlite3_column_text(r->pos, 4) : "");
+    o.later = sqlite3_column_int(r->pos, 5);
+    o.cont = sqlite3_column_int(r->pos, 6);
+    o.pround = (long)sqlite3_column_int64(r->pos, 7);
+    const char *h = (const char *)sqlite3_column_text(r->pos, 8);
+    fresh = 0;
+    if (off == (long long)st.st_size && sqlite3_column_int64(r->pos, 9) == mtime) off = -1; /* nothing new: one stat and one lookup */
+    else if (off > (long long)st.st_size) fresh = 1;
+    else {
+      char now[17];
+      head_hash(path, off, now);
+      fresh = !h || strcmp(h, now);
+    }
+  }
+  sqlite3_reset(r->pos);
+  if (off < 0) return;
+  if (fresh) { /* new, or replaced: read from the start */
+    off = 0;
+    turn = -1;
+    review_round_clear(&o);
+  }
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  o.text = review_line_at(r, f, o.text_off, 4, o.text_at);
+  o.sent = review_line_at(r, f, o.sent_off, 5, o.sent_at);
+  o.text_v = review_verdict(o.text);
+  o.sent_v = review_verdict(o.sent);
+  if (fseeko(f, (off_t)off, SEEK_SET) != 0) {
+    fclose(f);
+    review_round_clear(&o);
+    return;
+  }
+  r->files++;
+  review_round *closed = NULL;
+  long *closed_turn = NULL;
+  size_t nclosed = 0;
+  char *line = NULL;
+  size_t cap = 0;
+  ssize_t len;
+  long long pos = off;
+  while ((len = getline(&line, &cap, f)) > 0 && line[len - 1] == '\n') {
+    long long here = pos;
+    pos += len;
+    if (memmem(line, (size_t)len, "\"tool_use_id\"", 13)) continue; /* a tool's output */
+    if (!memmem(line, (size_t)len, "\"user\"", 6) && (!memmem(line, (size_t)len, "\"assistant\"", 11) ||
+                                                      (!memmem(line, (size_t)len, "\"text\"", 6) && !memmem(line, (size_t)len, "SendMessage", 11))))
+      continue;
+    sqlite3_bind_text(r->line, 1, line, (int)len, SQLITE_STATIC);
+    if (sqlite3_step(r->line) == SQLITE_ROW) {
+      const char *type = (const char *)sqlite3_column_text(r->line, 0), *at = (const char *)sqlite3_column_text(r->line, 2),
+                 *cwd = (const char *)sqlite3_column_text(r->line, 3), *text = (const char *)sqlite3_column_text(r->line, 4),
+                 *sent = (const char *)sqlite3_column_text(r->line, 5);
+      int said = 0;
+      for (const char *c = text; c && *c && !said; c++) said = !isspace((unsigned char)*c);
+      long pround = 0;
+      if (type && !strcmp(type, "user") && sqlite3_column_int(r->line, 1) && said && turn >= 0 && !review_asks(text, &pround)) {
+        o.cont = 1; /* only more of the same round */
+      } else if (type && !strcmp(type, "user") && sqlite3_column_int(r->line, 1) && said) { /* a prompt: the round before it is over */
+        if (turn >= 0) {
+          review_round *c = realloc(closed, (nclosed + 1) * sizeof *closed);
+          long *ct = realloc(closed_turn, (nclosed + 1) * sizeof *closed_turn);
+          if (!c || !ct) die("out of memory");
+          closed = c;
+          closed_turn = ct;
+          closed[nclosed] = o;
+          closed_turn[nclosed++] = turn;
+        } else free(o.text), free(o.sent);
+        memset(&o, 0, sizeof o);
+        review_round_clear(&o);
+        review_asks(text, &o.pround);
+        turn++;
+      } else if (type && !strcmp(type, "assistant") && !(o.cont && (o.text_v || o.sent_v))) {
+        int tv = said ? review_verdict(text) : 0, sv = sent ? review_verdict(sent) : 0;
+        if (said && (tv || !o.text_v)) {
+          free(o.text);
+          o.text_v = tv;
+          o.text = dup_text((const unsigned char *)text);
+          snprintf(o.text_at, sizeof o.text_at, "%s", at ? at : "");
+          o.text_off = here;
+          o.later = 0;
+        }
+        if (sent && (sv || !o.sent_v)) {
+          free(o.sent);
+          o.sent_v = sv;
+          o.sent = dup_text((const unsigned char *)sent);
+          snprintf(o.sent_at, sizeof o.sent_at, "%s", at ? at : "");
+          o.sent_off = here;
+          o.later = 1;
+        }
+      }
+      if (cwd && *cwd && !*o.cwd) snprintf(o.cwd, sizeof o.cwd, "%s", cwd);
+    }
+    sqlite3_reset(r->line);
+  }
+  free(line);
+  fclose(f);
+  char head[17];
+  head_hash(path, pos, head);
+  db_exec(db, "BEGIN IMMEDIATE");
+  for (size_t i = 0; i < nclosed; i++) {
+    review_record(db, r, session, parent, folder, closed_turn[i], &closed[i]);
+    review_round_clear(&closed[i]);
+  }
+  if (turn >= 0) review_record(db, r, session, parent, folder, turn, &o);
+  sqlite3_stmt *after[2] = {r->after_f, r->after};
+  review_run3(db, after, 2, session, parent, turn);
+  sqlite3_stmt *q = r->setpos;
+  sqlite3_bind_text(q, 1, path, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 2, folder, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 3, parent, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 4, session, -1, SQLITE_STATIC);
+  sqlite3_bind_int64(q, 5, pos);
+  sqlite3_bind_int64(q, 6, turn);
+  sqlite3_bind_int64(q, 7, o.text_off);
+  sqlite3_bind_int64(q, 8, o.sent_off);
+  sqlite3_bind_text(q, 9, o.cwd, -1, SQLITE_STATIC);
+  sqlite3_bind_int(q, 10, o.later);
+  sqlite3_bind_int(q, 11, o.cont);
+  sqlite3_bind_int64(q, 12, o.pround);
+  sqlite3_bind_text(q, 13, head, -1, SQLITE_STATIC);
+  sqlite3_bind_int64(q, 14, mtime);
+  if (sqlite3_step(q) != SQLITE_DONE) die("%s", sqlite3_errmsg(db));
+  sqlite3_reset(q);
+  db_exec(db, "COMMIT");
+  review_round_clear(&o);
+  free(closed);
+  free(closed_turn);
+}
+
+/* Scratch runs under a temporary folder are experiments, not changes. */
+static int review_scratch(const char *folder) {
+  static const char *const tmp[] = {"-private-tmp-", "-tmp-", "-private-var-folders-", "-var-folders-", NULL};
+  for (int i = 0; tmp[i]; i++)
+    if (!strncmp(folder, tmp[i], strlen(tmp[i]))) return 1;
+  return 0;
+}
+
+static int review_out_of_time(review_ctx *r) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return r->stopped = now.tv_sec > r->until.tv_sec || (now.tv_sec == r->until.tv_sec && now.tv_nsec >= r->until.tv_nsec);
+}
+
+/* Every Claude Code subagent transcript that grew since the last scan, as ctx usage walks them:
+ * what is kept out of the archive is kept out of the ledger. A first scan of a long history is
+ * spread over several, each going on where the last stopped. */
+static void review_scan(sqlite3 *db, long budget_ms) {
+  if (!db_int(db, "SELECT" REVIEW_ON)) return;
+  const char *cfg = getenv("CLAUDE_CONFIG_DIR"), *home = getenv("HOME");
+  char projects[4300];
+  if (cfg && *cfg) snprintf(projects, sizeof projects, "%s/projects", cfg);
+  else if (home && *home) snprintf(projects, sizeof projects, "%s/.claude/projects", home);
+  else return;
+  review_ctx r;
+  review_prepare(db, &r);
+  clock_gettime(CLOCK_MONOTONIC, &r.until);
+  r.until.tv_sec += budget_ms / 1000;
+  r.until.tv_nsec += (budget_ms % 1000) * 1000000;
+  if (r.until.tv_nsec >= 1000000000) {
+    r.until.tv_sec++;
+    r.until.tv_nsec -= 1000000000;
+  }
+  DIR *top = opendir(projects);
+  struct dirent *p;
+  while (top && !r.stopped && (p = readdir(top))) {
+    if (p->d_name[0] == '.' || review_scratch(p->d_name) || folder_excluded(db, p->d_name)) continue;
+    char dir[4600];
+    snprintf(dir, sizeof dir, "%s/%s", projects, p->d_name);
+    DIR *d = opendir(dir);
+    struct dirent *e;
+    while (d && !r.stopped && (e = readdir(d))) {
+      size_t n = strlen(e->d_name);
+      if (n < 7 || strcmp(e->d_name + n - 6, ".jsonl")) continue;
+      char session[256], subs[4900];
+      snprintf(session, sizeof session, "%.*s", (int)(n - 6), e->d_name);
+      if (session_forgotten(db, session)) continue;
+      snprintf(subs, sizeof subs, "%s/%s/subagents", dir, session);
+      DIR *s = opendir(subs);
+      struct dirent *a;
+      while (s && !r.stopped && (a = readdir(s))) {
+        size_t m = strlen(a->d_name);
+        if (m < 7 || strcmp(a->d_name + m - 6, ".jsonl")) continue;
+        char file[5200], agent[256];
+        snprintf(file, sizeof file, "%s/%s", subs, a->d_name);
+        snprintf(agent, sizeof agent, "%.*s", (int)(m - 6), a->d_name);
+        review_file(db, &r, file, agent, session, p->d_name);
+        review_out_of_time(&r);
+      }
+      if (s) closedir(s);
+    }
+    if (d) closedir(d);
+  }
+  if (top) closedir(top);
+  review_finish(&r);
+}
+
+/* ctx review: the ledger per project. --off and --on switch the reading of reports; classes
+ * lists the finding classes seen. */
+static int review_classes(sqlite3 *db, const char *project) {
+  sqlite3_stmt *q = db_prepare(db, "SELECT r.project, f.class, count(DISTINCT f.review) FROM ctx_review_finding f JOIN ctx_review r ON r.id = f.review"
+                                   " WHERE ?1 IS NULL OR r.project = ?1 GROUP BY r.project, f.class ORDER BY r.project, 3 DESC, f.class");
+  sqlite3_bind_text(q, 1, project, -1, SQLITE_STATIC);
+  char last[256] = "";
+  int any = 0;
+  while (sqlite3_step(q) == SQLITE_ROW) {
+    const char *p = (const char *)sqlite3_column_text(q, 0);
+    if (!any || strcmp(p, last)) printf("%s:\n", p);
+    snprintf(last, sizeof last, "%s", p);
+    any = 1;
+    printf("  %lld  %s\n", (long long)sqlite3_column_int64(q, 2), sqlite3_column_text(q, 1));
+  }
+  sqlite3_finalize(q);
+  if (!any) puts("No finding classes on record yet: reports name them in their finding: lines.");
+  return 0;
+}
+
+static int cmd_review(int argc, char **argv) {
+  int sw = argc == 1 && !strcmp(argv[0], "--off") ? 1 : argc == 1 && !strcmp(argv[0], "--on") ? 2 : 0;
+  int classes = argc >= 1 && !strcmp(argv[0], "classes") && (argc == 1 || (argc == 3 && !strcmp(argv[1], "--project")));
+  if (argc && !sw && !classes) die("usage: ctx review [classes [--project P]] | --off | --on");
+  sqlite3 *db = ctx_open();
+  if (sw) {
+    db_exec(db, sw == 1 ? "INSERT OR REPLACE INTO ctx_meta(key, value) VALUES ('review', 'off')" : "DELETE FROM ctx_meta WHERE key = 'review'");
+    puts(sw == 1 ? "the review ledger is off: ctx scan reads no reviewer reports; ctx review --on turns it back on"
+                 : "the review ledger is on: ctx scan reads reviewer reports again, from where it stopped");
+    sqlite3_close(db);
+    return 0;
+  }
+  if (!db_int(db, "SELECT" REVIEW_ON)) fputs("ctx: the review ledger is off, so nothing new is read; turn it on with: ctx review --on\n", stderr);
+  if (classes) {
+    int rc = review_classes(db, argc == 3 ? argv[2] : NULL);
+    sqlite3_close(db);
+    return rc;
+  }
+  long all = db_int(db, "SELECT count(*) FROM ctx_review"), full = db_int(db, "SELECT count(*) FROM ctx_review WHERE form = 'full'"),
+       projects = db_int(db, "SELECT count(DISTINCT project) FROM ctx_review");
+  if (!all) {
+    puts("Reviews on record: none yet. ctx scan reads them every hour from reviewers' reports.");
+    sqlite3_close(db);
+    return 0;
+  }
+  printf("Reviews on record: %ld report%s in %ld project%s; %ld read in full (%.0f%%), %ld by their verdict alone.\n", all, all == 1 ? "" : "s", projects,
+         projects == 1 ? "" : "s", full, 100.0 * (double)full / (double)all, all - full);
+  sqlite3_stmt *q = db_prepare(
+      db, "SELECT r.project, count(*), sum(r.round = 1),"
+          " sum(r.round = 1 AND r.verdict = 'APPROVE' AND coalesce(r.blocking, 0) = 0 AND coalesce(r.nits, 0) = 0),"
+          " (SELECT avg(m) FROM (SELECT max(c.round) AS m FROM ctx_review c WHERE c.project = r.project"
+          "   GROUP BY coalesce('c ' || c.checkin, 's ' || c.harness || ' ' || c.parent || ' ' || c.session))),"
+          " sum(r.blocking), sum(r.nits), sum(r.form = 'full'),"
+          " (SELECT coalesce(sum(u.dollars), 0) FROM (SELECT DISTINCT c.harness, c.session, c.parent FROM ctx_review c WHERE c.project = r.project) s"
+          "   JOIN ctx_usage u ON u.session = s.session AND u.harness = s.harness AND u.parent = s.parent)"
+          " FROM ctx_review r GROUP BY r.project ORDER BY count(*) DESC, r.project");
+  puts(" reports  first  yield  rounds  blocking  nits  full  dollars  project");
+  while (sqlite3_step(q) == SQLITE_ROW) {
+    long n = (long)sqlite3_column_int64(q, 1), first = (long)sqlite3_column_int64(q, 2), clean = (long)sqlite3_column_int64(q, 3),
+         inful = (long)sqlite3_column_int64(q, 7);
+    char yield[16] = "-", blocking[24] = "-", nits[24] = "-", fullp[16];
+    if (first) snprintf(yield, sizeof yield, "%.0f%%", 100.0 * (double)clean / (double)first);
+    if (sqlite3_column_type(q, 5) != SQLITE_NULL) snprintf(blocking, sizeof blocking, "%lld", (long long)sqlite3_column_int64(q, 5));
+    if (sqlite3_column_type(q, 6) != SQLITE_NULL) snprintf(nits, sizeof nits, "%lld", (long long)sqlite3_column_int64(q, 6));
+    snprintf(fullp, sizeof fullp, "%.0f%%", 100.0 * (double)inful / (double)n);
+    printf("%8ld%7ld%7s%8.2f%10s%6s%6s%9.2f  %s\n", n, first, yield, sqlite3_column_double(q, 4), blocking, nits, fullp, sqlite3_column_double(q, 8),
+           sqlite3_column_text(q, 0));
+  }
+  sqlite3_finalize(q);
+  puts("first: first reviews of a change. yield: the share of first reviews that approved with nothing open. rounds: mean review rounds per"
+       " change, per reviewer where a report names no check-in. blocking, nits: from finding lines. full: the share of reports with a review"
+       " line; the rest count by their verdict alone. dollars: the reviewers' spend at API prices, from ctx usage.");
+  long unread = db_int(db, "SELECT coalesce(sum(unparsed), 0) FROM ctx_review"), in = db_int(db, "SELECT count(*) FROM ctx_review WHERE unparsed > 0");
+  if (unread)
+    printf("%ld finding line%s could not be read, in %ld report%s; %s no count of blocking findings or nits.\n", unread, unread == 1 ? "" : "s", in,
+           in == 1 ? "" : "s", in == 1 ? "it shows" : "they show");
+  sqlite3_close(db);
+  return 0;
+}
+
 /* The share of a plan's limit each session used: every rise between two readings of an account's
  * window is split among the sessions that made responses on that account in between, by what
  * their responses cost at the dated prices, or by their tokens when none of them has a price. A
@@ -20270,6 +21185,7 @@ static int usage(void) {
         "       ctx migrate down VERSION [--yes]\n"
         "       ctx remember TEXT [--project P | --global] [--until DATE] [--from TURN] [--invariant]\n"
         "       ctx invariants [--project P] | --off | --on\n"
+        "       ctx review [classes [--project P]] | --off | --on\n"
         "       ctx handoff TEXT... | -\n"
         "       ctx decisions [--open] [--all] [--limit N]\n"
         "       ctx page [--open] [--out FILE]\n"
@@ -20327,6 +21243,7 @@ static int run(int argc, char **argv) {
   if (argc >= 2 && !strcmp(argv[1], "repeats")) return cmd_repeats(argc - 2, argv + 2);
   if (argc >= 3 && !strcmp(argv[1], "remember")) return cmd_remember(argc - 2, argv + 2);
   if (argc >= 2 && !strcmp(argv[1], "invariants")) return cmd_invariants(argc - 2, argv + 2);
+  if (argc >= 2 && !strcmp(argv[1], "review")) return cmd_review(argc - 2, argv + 2);
   if (argc >= 3 && !strcmp(argv[1], "handoff")) return cmd_handoff(argc - 2, argv + 2);
   if (argc >= 2 && !strcmp(argv[1], "decisions")) return cmd_decisions(argc - 2, argv + 2);
   if (argc == 3 && !strcmp(argv[1], "docs") && !strcmp(argv[2], "nudge")) return cmd_docs_nudge();

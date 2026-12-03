@@ -3856,7 +3856,7 @@ CLAUDE_CONFIG_DIR="$XC" "$CTX" scan >/dev/null
 "$CTX" forget 5e550000-0000-0000-0000-00000000000 2>/dev/null && fail "an ambiguous prefix is refused"
 export CTX_DB="$T/rebuild.sqlite"
 "$CTX" init >/dev/null
-[ "$("$CTX" sql "PRAGMA user_version")" = 27 ] || fail "a new file is at the current version"
+[ "$("$CTX" sql "PRAGMA user_version")" = 28 ] || fail "a new file is at the current version"
 [ "$("$CTX" sql "SELECT value FROM ctx_meta WHERE key='derived_version'")" = 7 ] || fail "derived version recorded"
 printf '{"uuid":"rb-1","timestamp":"2026-09-01T10:00:00Z","cwd":"/w/rb","message":{"role":"user","content":"the capybara rollout"}}\n{"uuid":"rb-2","timestamp":"2026-09-01T10:00:05Z","cwd":"/w/rb","message":{"role":"assistant","content":"rolled out the capybara"}}\n' > "$T/ab12cd99-rb.jsonl"
 "$CTX" archive "$T/ab12cd99-rb.jsonl" >/dev/null
@@ -3878,7 +3878,7 @@ grep -q 'rebuilding it once' "$T/rb.err" || fail "an old index is rebuilt on ope
 "$CTX" sql "DROP TABLE ctx_meta" >/dev/null; "$CTX" sql "PRAGMA user_version = 1" >/dev/null
 "$CTX" search --all capybara 2>"$T/rb3.err" | grep -q capybara || fail "an unversioned file still works"
 [ -s "$T/rb3.err" ] && fail "an unversioned file is upgraded without a rebuild"
-[ "$("$CTX" sql "PRAGMA user_version")" = 27 ] || fail "and is marked current"
+[ "$("$CTX" sql "PRAGMA user_version")" = 28 ] || fail "and is marked current"
 
 # Docs tickets: every documentation problem ctx finds becomes a ticket, once each, without the
 # person's sign-off, and the overview shows who holds it and carries a prod to that session.
@@ -5628,12 +5628,12 @@ CTX_NOW=2026-11-21T12:00:00Z "$CTX" usage handoff --recompute >/dev/null
 python3 "$M" make21 "$T/mig/e21.sqlite" test/v21-state.sql schema/index.sql "$(python3 "$M" q "$CTX_DB" "SELECT value FROM ctx_meta WHERE key = 'derived_version'")"
 python3 "$M" schema "$T/mig/e21.sqlite" "$T/mig/e21.schema"
 # refusals, and a plan that changes nothing without --yes
-"$CTX" migrate down 27 2>"$T/mig/err" && fail "migrate down to the archive's own version is refused"
-grep -q 'not above 27' "$T/mig/err" || fail "migrate: says why: $(cat "$T/mig/err")"
+"$CTX" migrate down 28 2>"$T/mig/err" && fail "migrate down to the archive's own version is refused"
+grep -q 'not above 28' "$T/mig/err" || fail "migrate: says why: $(cat "$T/mig/err")"
 "$CTX" migrate down 20 2>"$T/mig/err" && fail "migrate down with no script for the way is refused"
 grep -q 'no script from version 21 to 20' "$T/mig/err" || fail "migrate: names the missing script: $(cat "$T/mig/err")"
 "$CTX" migrate down 21 > "$T/mig/plan" || fail "migrate: the plan"
-grep -q '27-down.sql' "$T/mig/plan" && grep -q '26-down.sql' "$T/mig/plan" && grep -q '25-down.sql' "$T/mig/plan" && grep -q '24-down.sql' "$T/mig/plan" && grep -q '23-down.sql' "$T/mig/plan" && grep -q '22-down.sql' "$T/mig/plan" && grep -q 'Run it again with --yes' "$T/mig/plan" || fail "migrate: the plan names each script: $(cat "$T/mig/plan")"
+grep -q '28-down.sql' "$T/mig/plan" && grep -q '27-down.sql' "$T/mig/plan" && grep -q '26-down.sql' "$T/mig/plan" && grep -q '25-down.sql' "$T/mig/plan" && grep -q '24-down.sql' "$T/mig/plan" && grep -q '23-down.sql' "$T/mig/plan" && grep -q '22-down.sql' "$T/mig/plan" && grep -q 'Run it again with --yes' "$T/mig/plan" || fail "migrate: the plan names each script: $(cat "$T/mig/plan")"
 grep -q 'Any newer ctx run against this archive.*upgrades it again, so install the older ctx first' "$T/mig/plan" || fail "migrate: the plan says a newer ctx upgrades the archive again: $(cat "$T/mig/plan")"
 # every step is one transaction: when 22-down.sql fails, the later scripts' parts are undone too
 python3 "$M" run "$CTX_DB" /dev/stdin <<'EOF'
@@ -5641,11 +5641,30 @@ CREATE TRIGGER mig_hold BEFORE DELETE ON ctx_meta WHEN old.key GLOB 'plan-told:*
 EOF
 "$CTX" migrate down 21 --yes >/dev/null 2>"$T/mig/err" && fail "migrate: a failing step fails the whole"
 grep -q 'nothing was changed' "$T/mig/err" || fail "migrate: says nothing was changed: $(cat "$T/mig/err")"
-[ "$(python3 "$M" q "$CTX_DB" "SELECT (SELECT user_version FROM pragma_user_version) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_account_seen') || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name = 'purpose') || ' ' || (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_scope_judged) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_usage_account') || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_ticket_watch') || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_invariant_served')")" = "27 1 1 3 1 1 1 1" ] || fail "migrate: a failed run leaves the archive at 27 as it was"
+[ "$(python3 "$M" q "$CTX_DB" "SELECT (SELECT user_version FROM pragma_user_version) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_account_seen') || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name = 'purpose') || ' ' || (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_scope_judged) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_usage_account') || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_ticket_watch') || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_invariant_served') || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_review')")" = "28 1 1 3 1 1 1 1 1" ] || fail "migrate: a failed run leaves the archive at 28 as it was"
 python3 "$M" run "$CTX_DB" /dev/stdin <<'EOF'
 DROP TRIGGER mig_hold;
 EOF
-[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 27 ] || fail "migrate: nothing changes without --yes"
+[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 28 ] || fail "migrate: nothing changes without --yes"
+# down one version: exactly the schema the up scripts make at 27, every version-27 table as it was;
+# the review ledger and its switch go
+cp "$T/mig/e21.sqlite" "$T/mig/e27.sqlite"
+for v in 22 23 24 25 26 27; do python3 "$M" run "$T/mig/e27.sqlite" schema/migrate/$v-up.sql; done
+python3 "$M" schema "$T/mig/e27.sqlite" "$T/mig/e27.schema"
+cp "$CTX_DB" "$T/mig/r28.sqlite"
+python3 "$M" dump-like "$T/mig/r28.sqlite" "$T/mig/d27.json" "$T/mig/e27.sqlite"
+python3 "$M" run "$T/mig/r28.sqlite" /dev/stdin <<'EOF'
+INSERT INTO ctx_review(id, harness, session, parent, turn, folder, project, checkin, round, verdict, form, blocking, nits, at) VALUES (1, 'claude', 'agent-m', 'm-1', 0, '-w-m', 'm', 'abc', 1, 'REQUEST_CHANGES', 'full', 1, 0, '2026-11-20T10:00:00Z');
+INSERT INTO ctx_review_finding(review, n, label, path, line, class, text) VALUES (1, 0, 'blocking', 'a.c', 1, 'race', 'two writers');
+INSERT INTO ctx_review_escape(project, checkin, reviewed, at) VALUES ('m', 'abc', 1, '2026-11-21T10:00:00Z');
+INSERT INTO ctx_review_read(path, folder, parent, session, offset, turn) VALUES ('/x/agent-m.jsonl', '-w-m', 'm-1', 'agent-m', 10, 0);
+EOF
+CTX_DB="$T/mig/r28.sqlite" "$CTX" review --off >/dev/null
+CTX_DB="$T/mig/r28.sqlite" "$CTX" migrate down 27 --yes | grep -q 'at version 27' || fail "migrate down 27 --yes"
+[ "$(python3 "$M" q "$T/mig/r28.sqlite" "PRAGMA user_version")" = 27 ] || fail "migrate: user_version is 27"
+python3 "$M" same-schema "$T/mig/r28.sqlite" "$T/mig/e27.schema" || fail "migrate: 28-down.sql leaves version 27's schema, no more and no less"
+python3 "$M" same-rows "$T/mig/r28.sqlite" "$T/mig/d27.json" || fail "migrate: 28-down.sql leaves every version-27 table as it was"
+[ "$(python3 "$M" q "$T/mig/r28.sqlite" "SELECT count(*) FROM ctx_meta WHERE key = 'review'")" = 0 ] || fail "migrate: 28-down.sql takes the review switch away"
 # down one version: exactly the schema the up scripts make at 26, every version-26 table as it was;
 # an invariant stays a rule of its own project, and only of that project
 cp "$T/mig/e21.sqlite" "$T/mig/e26.sqlite"
@@ -5724,10 +5743,12 @@ python3 "$M" run "$MS" schema/migrate/26-up.sql
 [ "$(python3 "$M" q "$MS" "PRAGMA user_version")" = 26 ] || fail "migrate: 26-up.sql leaves version 26"
 python3 "$M" run "$MS" schema/migrate/27-up.sql
 [ "$(python3 "$M" q "$MS" "PRAGMA user_version")" = 27 ] || fail "migrate: 27-up.sql leaves version 27"
+python3 "$M" run "$MS" schema/migrate/28-up.sql
+[ "$(python3 "$M" q "$MS" "PRAGMA user_version")" = 28 ] || fail "migrate: 28-up.sql leaves version 28"
 [ "$(python3 "$M" q "$MS" "SELECT (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_usage_read) || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name IN ('folder', 'purpose'))")" = "0 0 2" ] || fail "migrate: 23-up.sql rebuilds ctx_usage and reads again"
 # up by ctx itself, which must come to the same schema
 "$CTX" sql "SELECT 1" >/dev/null
-[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 27 ] || fail "migrate: ctx brings the archive up to 27"
+[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 28 ] || fail "migrate: ctx brings the archive up to 28"
 python3 "$M" schema "$CTX_DB" "$T/mig/r25.schema"
 python3 "$M" same-schema "$MS" "$T/mig/r25.schema" || fail "migrate: the up scripts make the schema ctx makes"
 python3 "$M" same-rows "$CTX_DB" "$T/mig/d21.json" || fail "migrate: going up leaves every version-21 table as it was"
@@ -5747,6 +5768,245 @@ for db in "$CTX_DB" "$MS"; do
   python3 "$M" same-schema "$db" "$T/mig/e21.schema" || fail "migrate: back to trunk's schema"
   python3 "$M" same-rows "$db" "$T/mig/d21.json" || fail "migrate: every version-21 table has the rows it had"
 done
+
+# The review ledger: ctx scan reads what reviewers returned from the final message of each round of
+# a subagent's or teammate's transcript that names a verdict, with its review: and finding: lines
+# when it has them; ctx review sums it up per project.
+RV="$T/rv/cfg/projects"
+mkdir -p "$RV/-w-rv/rv-1/subagents" "$RV/-w-other/rv-2/subagents" "$RV/-private-tmp-x/rv-3/subagents"
+cat > "$T/rv/mk.py" <<'PYEOF'
+import json, sys
+n = [0]
+def line(kind, cwd, content, at, model=True, meta=None):
+    n[0] += 1
+    d = {"type": kind, "uuid": "u%d" % n[0], "timestamp": at, "sessionId": "x", "cwd": cwd, "isSidechain": True, "message": {"role": kind, "content": content}}
+    if meta is not None:  # the harness's own text; a coordinator's message is still a prompt
+        d["isMeta"] = True
+        if meta: d["origin"] = {"kind": meta}
+    if kind == "assistant" and model:
+        d["message"].update(id="msg-%s-%d" % (sys.argv[2], n[0]), model="claude-opus-5-5", usage={"input_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 100})
+    return json.dumps(d) + "\n"
+def text(t): return [{"type": "text", "text": t}]
+def tool(i, name, inp): return [{"type": "tool_use", "id": i, "name": name, "input": inp}]
+def result(i, t): return [{"type": "tool_result", "tool_use_id": i, "content": t}]
+out, name, cwd = sys.argv[1], sys.argv[2], sys.argv[3]
+at = "2026-11-20T10:%02d:00Z"
+rounds = json.loads(sys.argv[4])  # [[prompt, [[kind, payload], ...]], ...]
+with open(out, "a") as f:
+    for k, (prompt, steps) in enumerate(rounds):
+        f.write(line("user", cwd, prompt[1], at % k, meta=prompt[0]) if isinstance(prompt, list) else line("user", cwd, prompt, at % k))
+        for i, (kind, payload) in enumerate(steps):
+            if kind == "text": f.write(line("assistant", cwd, text(payload), at % k))
+            elif kind == "meta": f.write(line("user", cwd, payload[1], at % k, meta=payload[0]))
+            elif kind == "bash": f.write(line("assistant", cwd, tool("t%d%d" % (k, i), "Bash", {"command": payload}), at % k)); f.write(line("user", cwd, result("t%d%d" % (k, i), "REQUEST_CHANGES in the output"), at % k))
+            elif kind == "send": f.write(line("assistant", cwd, tool("s%d%d" % (k, i), "SendMessage", {"to": "team-lead", "message": payload}), at % k)); f.write(line("user", cwd, result("s%d%d" % (k, i), "sent"), at % k))
+PYEOF
+mk() { python3 "$T/rv/mk.py" "$@"; }
+printf '{"type":"user","uuid":"p1","timestamp":"2026-11-20T09:00:00Z","sessionId":"rv-1","cwd":"/w/rv","message":{"role":"user","content":"start the review loop"}}\n' > "$RV/-w-rv/rv-1.jsonl"
+printf '{"type":"user","uuid":"p2","timestamp":"2026-11-20T09:00:00Z","sessionId":"rv-2","cwd":"/w/other","message":{"role":"user","content":"another project"}}\n' > "$RV/-w-other/rv-2.jsonl"
+printf '{"type":"user","uuid":"p3","timestamp":"2026-11-20T09:00:00Z","sessionId":"rv-3","cwd":"/private/tmp/x","message":{"role":"user","content":"a scratch run"}}\n' > "$RV/-private-tmp-x/rv-3.jsonl"
+mk "$RV/-w-rv/rv-1/subagents/agent-a1.jsonl" a1 /w/rv '[["Review the change 15ccfab9a441", [["text", "I will decide whether to APPROVE after the tests."], ["bash", "make check"],
+  ["text", "**Verdict: REQUEST_CHANGES**\n\nreview: rv 15ccfab9a441 round 1 REQUEST_CHANGES\nfinding: blocking src/ctx.c:8728 lost-write | a watch is lost when the archive is busy\nfinding: nit docs/howto.md:905 doc-out-of-step | a subagent'"'"'s watch goes to its parent\n"]]],
+  ["<teammate-message>fixed both, look again</teammate-message>", [["bash", "make check"], ["text", "- review: rv 15ccfab9a441 round 2 APPROVE\n\nBoth are fixed."]]]]'
+mk "$RV/-w-rv/rv-1/subagents/agent-a2.jsonl" a2 /w/rv '[["Review the parser", [["text", "**APPROVE_WITH_NITS.** The delta is fine.\n\n1. One nit about naming."]]]]'
+mk "$RV/-w-rv/rv-1/subagents/agent-a3.jsonl" a3 /w/rv '[["Implement the fix", [["bash", "make"], ["text", "DONE. Tests pass; ready for someone to approve."]]]]'
+mk "$RV/-w-rv/rv-1/subagents/agent-a4.jsonl" a4 /w/rv '[["Review the lock change", [["send", "**REQUEST_CHANGES**\n1. **finding:** blocking src/a.c:10 race | two writers at once\n2) `finding: blocking src/b.c error-swallowed | the error is dropped`"], ["text", "Sent the review to team-lead."]]]]'
+mk "$RV/-w-rv/rv-1/subagents/agent-a5.jsonl" a5 /w/rv '[["Review the small fix", [["meta", ["", "<system-reminder>a reminder, not a prompt</system-reminder>"]], ["text", "APPROVE. No findings."],
+  ["meta", ["task-notification", "a background task finished"]]]]]'
+mk "$RV/-w-other/rv-2/subagents/agent-a6.jsonl" a6 /w/other '[["Review it", [["text", "Here is the review.\n\n## VERDICT: APPROVE WITH NITS\n\nfinding: nit lib/x.py:3 naming | x is a poor name"]]]]'
+mk "$RV/-private-tmp-x/rv-3/subagents/agent-a7.jsonl" a7 /private/tmp/x '[["Review the scratch change", [["text", "REQUEST_CHANGES"]]]]'
+export CTX_DB="$T/rv/ctx.sqlite"
+"$CTX" init >/dev/null
+rsql() { "$CTX" sql "$1" | tr '\t' ' '; }
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(session || ':' || turn || ':' || project || ':' || coalesce(checkin, '-') || ':' || round || ':' || verdict || ':' || form || ':' || coalesce(blocking, '-') || ':' || coalesce(nits, '-'), ' ') FROM (SELECT * FROM ctx_review ORDER BY session, turn)")" = \
+  "agent-a1:0:rv:15ccfab9a441:1:REQUEST_CHANGES:full:1:1 agent-a1:1:rv:15ccfab9a441:2:APPROVE:full:0:0 agent-a2:0:rv:-:1:APPROVE_WITH_NITS:verdict:-:- agent-a4:0:rv:-:1:REQUEST_CHANGES:verdict:2:0 agent-a5:0:rv:-:1:APPROVE:verdict:-:- agent-a6:0:other:-:1:APPROVE_WITH_NITS:verdict:0:1" ] || fail "review: the reports and their verdicts: $(rsql "SELECT * FROM ctx_review")"
+[ "$(rsql "SELECT count(*) FROM ctx_review WHERE parent = 'rv-1' AND harness = 'claude' AND at = '2026-11-20T10:00:00Z' AND landed = 0")" = 4 ] || fail "review: who, when, and before landing: $(rsql "SELECT * FROM ctx_review")"
+[ "$(rsql "SELECT group_concat(label || '|' || path || '|' || coalesce(line, '-') || '|' || class || '|' || text || '|' || coalesce(confirmed, '-'), '/') FROM (SELECT f.* FROM ctx_review_finding f JOIN ctx_review r ON r.id = f.review ORDER BY r.session, r.turn, f.n)")" = \
+  "blocking|src/ctx.c|8728|lost-write|a watch is lost when the archive is busy|-/nit|docs/howto.md|905|doc-out-of-step|a subagent's watch goes to its parent|-/blocking|src/a.c|10|race|two writers at once|-/blocking|src/b.c|-|error-swallowed|the error is dropped|-/nit|lib/x.py|3|naming|x is a poor name|-" ] || fail "review: the finding lines: $(rsql "SELECT * FROM ctx_review_finding")"
+[ "$(rsql "SELECT count(*) FROM ctx_review_escape")" = 0 ] || fail "review: no escapes are recorded in phase 0"
+# again: nothing changes, and every row keeps its id
+IDS=$(rsql "SELECT group_concat(id) FROM ctx_review")
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(id) FROM ctx_review") $(rsql "SELECT count(*) FROM ctx_review_finding")" = "$IDS 5" ] || fail "review: a second scan changes nothing"
+# a transcript that grows: a new round is read from where the last scan stopped, and a round still
+# open takes its latest final message
+mk "$RV/-w-rv/rv-1/subagents/agent-a2.jsonl" a2 /w/rv '[[["coordinator", "The coordinator sent a message while you were working: look again at the parser"], [["text", "**REQUEST_CHANGES**: the nit became a bug."]]]]'
+python3 - "$RV/-w-rv/rv-1/subagents/agent-a5.jsonl" <<'PYEOF'
+import json, sys
+open(sys.argv[1], "a").write(json.dumps({"type": "assistant", "uuid": "late", "timestamp": "2026-11-20T10:05:00Z", "cwd": "/w/rv", "message": {"role": "assistant", "content": [{"type": "text", "text": "On a second look, REQUEST_CHANGES: the fix has no test."}]}}) + "\n")
+PYEOF
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(session || ':' || turn || ':' || round || ':' || verdict || ':' || at, ' ') FROM (SELECT * FROM ctx_review WHERE session IN ('agent-a2', 'agent-a5') ORDER BY session, turn)")" = \
+  "agent-a2:0:1:APPROVE_WITH_NITS:2026-11-20T10:00:00Z agent-a2:1:2:REQUEST_CHANGES:2026-11-20T10:00:00Z agent-a5:0:1:REQUEST_CHANGES:2026-11-20T10:05:00Z" ] || fail "review: a grown transcript: $(rsql "SELECT * FROM ctx_review")"
+[ "$(rsql "SELECT count(*) FROM ctx_review")" = 7 ] || fail "review: seven reports now"
+# ctx review: per project, from the ledger and ctx_usage
+"$CTX" review > "$T/rv/out" || fail "ctx review"
+head -1 "$T/rv/out" | grep -q '^Reviews on record: 7 reports in 2 projects; 2 read in full (29%), 5 by their verdict alone\.$' || fail "review: the headline: $(cat "$T/rv/out")"
+[ "$(awk '$NF == "rv" { $NF = ""; $8 = ""; print }' "$T/rv/out" | tr -s ' ')" = "6 4 0% 1.50 3 1 33% " ] || fail "review: the rv row: $(cat "$T/rv/out")"
+[ "$(awk '$NF == "other" { $NF = ""; $8 = ""; print }' "$T/rv/out" | tr -s ' ')" = "1 1 0% 1.00 0 1 0% " ] || fail "review: the other row: $(cat "$T/rv/out")"
+D=$(rsql "SELECT printf('%.2f', sum(dollars)) FROM ctx_usage WHERE parent = 'rv-1' AND session IN ('agent-a1', 'agent-a2', 'agent-a4', 'agent-a5')")
+[ "$(awk '$NF == "rv" { print $8 }' "$T/rv/out")" = "$D" ] || fail "review: the reviewers' spend comes from ctx_usage ($D): $(cat "$T/rv/out")"
+grep -q '^ reports  first  yield  rounds  blocking  nits  full  dollars  project$' "$T/rv/out" || fail "review: the column heads: $(cat "$T/rv/out")"
+# one first review that approved with nothing open, out of five
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" sql "UPDATE ctx_review SET verdict = 'APPROVE' WHERE session = 'agent-a5'" >/dev/null
+[ "$("$CTX" review | awk '$NF == "rv" { print $3 }')" = "25%" ] || fail "review: first-review yield: $("$CTX" review)"
+"$CTX" review classes > "$T/rv/classes" || fail "ctx review classes"
+[ "$(tr '\n' '/' < "$T/rv/classes")" = "other:/  1  naming/rv:/  1  doc-out-of-step/  1  error-swallowed/  1  lost-write/  1  race/" ] || fail "review classes: $(cat "$T/rv/classes")"
+"$CTX" review bogus 2>/dev/null && fail "review: an unknown argument is refused"
+# ctx exclude takes the reports read from an excluded folder away, as it does their spend
+"$CTX" exclude /w/other >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review WHERE project = 'other'") $(rsql "SELECT count(*) FROM ctx_review_finding WHERE class = 'naming'")" = "0 0" ] || fail "review: an excluded folder's reports go"
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE folder = '-w-other'")" = 0 ] || fail "review: and the places kept in its transcripts"
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review WHERE project = 'other'")" = 0 ] || fail "review: and are not read again"
+"$CTX" exclude --remove /w/other >/dev/null
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review WHERE project = 'other'")" = 1 ] || fail "review: back once the folder is no longer excluded"
+# doctor says what the ledger holds
+CTX_NOW=2027-01-01T00:00:00Z "$CTX" doctor > "$T/rv/doc" || true
+grep -Eq '^ok +review +7 reports from 2 projects, 2 read in full; 0 in the last 30 days$' "$T/rv/doc" || fail "review: the doctor line: $(cat "$T/rv/doc")"
+CTX_NOW=2026-11-25T00:00:00Z "$CTX" doctor | grep -Eq '^ok +review +7 reports from 2 projects, 2 read in full; 7 in the last 30 days$' || fail "review: the doctor line counts the last 30 days: $(CTX_NOW=2026-11-25T00:00:00Z "$CTX" doctor)"
+# the off switch: nothing is read while it is off, and doctor says so
+"$CTX" review --off | grep -q 'ctx review --on' || fail "review --off says how to turn it back on"
+mk "$RV/-w-rv/rv-1/subagents/agent-a8.jsonl" a8 /w/rv '[["Review the late change", [["text", "REQUEST_CHANGES"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review")" = 7 ] || fail "review: nothing is read while off"
+"$CTX" doctor | grep -Eq '^ok +review +off \(ctx review --on\); 7 reports' || fail "review: doctor says when it is off: $("$CTX" doctor)"
+"$CTX" review 2>&1 >/dev/null | grep -q 'ctx review --on' || fail "review: the report says the ledger is off"
+"$CTX" review --on | grep -q 'is on' || fail "review --on"
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review WHERE session = 'agent-a8'")" = 1 ] || fail "review: read again once on"
+# a forgotten session takes its subagents' reports with it
+"$CTX" forget rv-1 >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review WHERE parent = 'rv-1'") $(rsql "SELECT count(*) FROM ctx_review_finding")" = "0 1" ] || fail "review: a forgotten session's reports go, and only those: $(rsql "SELECT count(*) FROM ctx_review_finding")"
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE parent = 'rv-1'")" = 0 ] || fail "review: and the places kept in its subagents' transcripts"
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review WHERE parent = 'rv-1'")" = 0 ] || fail "review: and are not read again"
+
+# How a report's verdict is read: its review: line; else a Verdict line; else a line that starts
+# with one; else a verdict word standing on its own. A verdict named in negation, as a condition, in
+# quotes or code, or as the object of a sentence does not count; nor do everyday words in lower case.
+# More than one at the same level gives the gravest.
+mkdir -p "$RV/-w-rv/rv-5/subagents"
+printf '{"type":"user","uuid":"p5","timestamp":"2026-11-20T09:00:00Z","sessionId":"rv-5","cwd":"/w/rv","message":{"role":"user","content":"verdict cases"}}\n' > "$RV/-w-rv/rv-5.jsonl"
+python3 - "$T/rv/cases.json" <<'PYEOF'
+import json, sys
+cases = [
+  "I would not APPROVE this as it stands. REQUEST_CHANGES: the lock is taken twice.",
+  'The brief says "APPROVE only when every test passes". One test fails, so REQUEST_CHANGES.',
+  'The handler sets `event: "APPROVE"` on the wrong branch.\n\nREQUEST_CHANGES',
+  "```\nverdict = APPROVE\n```\nThe constant above is wrong, so I REQUEST_CHANGES.",
+  "First pass: APPROVE_WITH_NITS.\nAfter running the tests: REQUEST_CHANGES.",
+  "verdict: approve with nits\n\nthe naming nit is all.",
+  "Verdict: Request Changes",
+  "REQUEST-CHANGES: the migration has no down script.",
+  "**Verdict: APPROVE**\n\nNothing here calls for REQUEST_CHANGES.",
+  "Before I can APPROVE, the test must fail first. REQUEST_CHANGES.",
+  "DONE. Tests pass; ready for the reviewer to approve.",
+  "Addressed the REQUEST_CHANGES findings from round 1; make check passes.",
+  "The reviewer returned REQUEST_CHANGES; I fixed both and pushed.",
+  "REQUEST_CHANGES.\n\nI would APPROVE once the test is in.",
+  "Possible answers are APPROVE, APPROVE_WITH_NITS or REQUEST_CHANGES; mine follows.\n\n## APPROVE_WITH_NITS",
+  "I approve of the approach, but where are the tests?",
+  "My verdict on the lock change is **REQUEST_CHANGES**, with one blocking finding.",
+  "Verdicts: #12 APPROVE, #13 REQUEST_CHANGES.",
+  "Approve.\n\nA clean change.",
+  "Verdict: `APPROVE_WITH_NITS`",
+  "Verdict: not ready.\n\nREQUEST_CHANGES would be too strong; APPROVE_WITH_NITS.",
+  "> Reply with APPROVE or REQUEST_CHANGES.\n\nAPPROVE",
+  # reports read from real transcripts whose first and last verdict words differ, reworded
+  "**1. parse.go:735 - REQUEST_CHANGES (over-rejection).**\n\n### Verdict: REQUEST_CHANGES\n\nIf the empty case is out of scope this downgrades to APPROVE_WITH_NITS.",
+  "**Verdict: APPROVE_WITH_NITS, leaning REQUEST_CHANGES on item 1.**",
+  "**Verdict: not safe to push.**\n1. **a.c - APPROVE.**\n2. **b.c - REQUEST_CHANGES.**\n3. **c.c - APPROVE_WITH_NITS.**",
+  "Process note: from now on I deploy only the exact tip that has an APPROVE with no open findings.",
+  "**#48: REQUEST_CHANGES, one must-fix.**\n\n**#49: APPROVE_WITH_NITS.**",
+  "Draft 3 of abc gets APPROVE and draft 3 of def gets REQUEST_CHANGES.",
+  "Verdict: REQUEST_CHANGES for one line; otherwise APPROVE_WITH_NITS.",
+]
+json.dump([["Review case %d" % k, [["text", c]]] for k, c in enumerate(cases)], open(sys.argv[1], "w"))
+PYEOF
+mk "$RV/-w-rv/rv-5/subagents/agent-v1.jsonl" v1 /w/rv "$(cat "$T/rv/cases.json")"
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+RVR=REQUEST_CHANGES RVN=APPROVE_WITH_NITS RVA=APPROVE
+[ "$(rsql "SELECT group_concat(turn || ':' || verdict, ' ') FROM (SELECT * FROM ctx_review WHERE session = 'agent-v1' ORDER BY turn)")" = \
+  "0:$RVR 1:$RVR 2:$RVR 3:$RVR 4:$RVR 5:$RVN 6:$RVR 7:$RVR 8:$RVA 9:$RVR 13:$RVR 14:$RVN 16:$RVR 17:$RVR 18:$RVA 19:$RVN 20:$RVN 21:$RVA 22:$RVR 23:$RVN 24:$RVR 26:$RVR 27:$RVR 28:$RVR" ] || \
+  fail "review: the verdict cases: $(rsql "SELECT group_concat(turn || ':' || verdict, ' ') FROM (SELECT * FROM ctx_review WHERE session = 'agent-v1' ORDER BY turn)")"
+# Nothing a report holds is stored with its secrets, and the place kept in a transcript holds no
+# text of it.
+GHP=ghp_$(printf 'A1b2C3d4%.0s' 1 2 3 4 5)
+mk "$RV/-w-rv/rv-5/subagents/agent-s1.jsonl" s1 /w/rv '[["Review the token change", [["text", "REQUEST_CHANGES\nreview: rv abc123 round 1 REQUEST_CHANGES\nfinding: blocking src/k.c:4 secret-logged | '"$GHP"' is written to the log"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review_finding WHERE class = 'secret-logged' AND text = '[REDACTED] is written to the log'")" = 1 ] || fail "review: a finding is stored redacted: $(rsql "SELECT text FROM ctx_review_finding")"
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE path LIKE '%agent-s1%'")" = 1 ] || fail "review: the open round's place is kept"
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE state LIKE '%ghp_%' OR state LIKE '%REQUEST%' OR state LIKE '%finding%'")" = 0 ] || fail "review: the place holds no report text: $(rsql "SELECT state FROM ctx_review_read")"
+[ "$(rsql "SELECT count(*) FROM ctx_review_finding WHERE text LIKE '%ghp_%'") $(rsql "SELECT count(*) FROM ctx_review WHERE checkin LIKE '%ghp_%'")" = "0 0" ] || fail "review: no secret stored"
+# the open round, read again from its place when the transcript grows, keeps its report
+mk "$RV/-w-rv/rv-5/subagents/agent-s1.jsonl" s1 /w/rv '[["Thanks. What did you mean by the log?", [["text", "That the token reaches the log; REQUEST_CHANGES stands."]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(turn || ':' || round || ':' || verdict || ':' || blocking, ' ') FROM ctx_review WHERE session = 'agent-s1'")" = "0:1:$RVR:1" ] || fail "review: a question after a report starts no round: $(rsql "SELECT * FROM ctx_review WHERE session = 'agent-s1'")"
+# a nudge for a report not yet given continues the round
+mk "$RV/-w-rv/rv-5/subagents/agent-s6.jsonl" s6 /w/rv '[["Review the cache change", [["text", "Reading the diff now."]]], ["Status check: please send what you have.", [["text", "REQUEST_CHANGES: the cache is never cleared."]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(turn || ':' || round || ':' || verdict, ' ') FROM ctx_review WHERE session = 'agent-s6'")" = "0:1:$RVR" ] || fail "review: a nudge starts no round: $(rsql "SELECT * FROM ctx_review WHERE session = 'agent-s6'")"
+# a fresh reviewer whose prompt names its round is not a first review
+mk "$RV/-w-rv/rv-5/subagents/agent-s2.jsonl" s2 /w/rv '[["Round 3 review of abc123: the two fixes are in.", [["text", "APPROVE."]]]]'
+mk "$RV/-w-rv/rv-5/subagents/agent-s3.jsonl" s3 /w/rv '[["Re-review abc123 after the fix.", [["text", "APPROVE."]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(session || ':' || round, ' ') FROM (SELECT * FROM ctx_review WHERE session IN ('agent-s2', 'agent-s3') ORDER BY session)")" = "agent-s2:3 agent-s3:2" ] || fail "review: the round a prompt names: $(rsql "SELECT session, round FROM ctx_review WHERE session IN ('agent-s2', 'agent-s3')")"
+# a finding whose path has a space is read; one that cannot be read is counted, and its report
+# shows no count of findings rather than none
+mk "$RV/-w-rv/rv-5/subagents/agent-s4.jsonl" s4 /w/rv '[["Review the docs", [["text", "REQUEST_CHANGES\nfinding: blocking docs/my notes.md:12 stale | the example is old\nfinding: nit docs/a.md:3 typo | tpyo"]]],
+  ["Review again", [["text", "REQUEST_CHANGES\nfinding: blocking the example is still old"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(label || '|' || path || '|' || line || '|' || class, '/') FROM (SELECT f.* FROM ctx_review_finding f JOIN ctx_review r ON r.id = f.review WHERE r.session = 'agent-s4' ORDER BY r.turn, f.n)")" = \
+  "blocking|docs/my notes.md|12|stale/nit|docs/a.md|3|typo" ] || fail "review: a path with a space: $(rsql "SELECT * FROM ctx_review_finding")"
+[ "$(rsql "SELECT group_concat(turn || ':' || coalesce(blocking, '-') || ':' || coalesce(nits, '-') || ':' || unparsed, ' ') FROM (SELECT * FROM ctx_review WHERE session = 'agent-s4' ORDER BY turn)")" = "0:1:1:0 1:-:-:1" ] || \
+  fail "review: an unread finding line: $(rsql "SELECT * FROM ctx_review WHERE session = 'agent-s4'")"
+"$CTX" review | grep -q '^1 finding line could not be read, in 1 report' || fail "review: says what it could not read: $("$CTX" review)"
+# the lines are read in a code block too, where a verdict word is not
+mk "$RV/-w-rv/rv-5/subagents/agent-s7.jsonl" s7 /w/rv '[["Review the lock", [["text", "Findings below.\n\n```\nreview: rv abc123 round 1 REQUEST_CHANGES\nfinding: blocking src/a.c:1 race | two writers\n```"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT verdict || ':' || form || ':' || blocking FROM ctx_review WHERE session = 'agent-s7'")" = "$RVR:full:1" ] || fail "review: lines in a code block: $(rsql "SELECT * FROM ctx_review WHERE session = 'agent-s7'")"
+# but a quoted line is never read, a fenced review line that the report's own verdict contradicts
+# is an example, fenced review lines that disagree give none, and only the chosen review line's
+# findings count
+mk "$RV/-w-rv/rv-5/subagents/agent-q1.jsonl" q1 /w/rv '[["Review the docs", [["text", "Verdict: APPROVE\n\nThe docs example reads:\n\n```\nreview: ctx 15ccfab9a441 round 1 REQUEST_CHANGES\n```"]]]]'
+mk "$RV/-w-rv/rv-5/subagents/agent-q2.jsonl" q2 /w/rv '[["Review the fix", [["text", "Last round said:\n\n> review: fx abc123 round 1 REQUEST_CHANGES\n> finding: blocking src/a.c:1 race | two writers\n\nreview: fx abc124 round 2 APPROVE"]]]]'
+mk "$RV/-w-rv/rv-5/subagents/agent-q3.jsonl" q3 /w/rv '[["Review the fix", [["text", "REQUEST_CHANGES\n\n```\nreview: fx abc124 round 2 REQUEST_CHANGES\nfinding: blocking src/b.c:2 leak | the handle leaks\n```\n\nFor reference, round 1:\n\n```\nreview: fx abc123 round 1 REQUEST_CHANGES\nfinding: blocking src/a.c:1 race | two writers\n```"]]]]'
+mk "$RV/-w-rv/rv-5/subagents/agent-q4.jsonl" q4 /w/rv '[["Review the fix", [["text", "REQUEST_CHANGES\n\n```\nreview: fx abc124 round 2 REQUEST_CHANGES\nfinding: blocking src/b.c:2 leak | the handle leaks\n```\n\nreview: fx abc125 round 3 REQUEST_CHANGES\nfinding: nit src/c.c:3 naming | a poor name"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(session || ':' || verdict || ':' || form || ':' || coalesce(checkin, '-') || ':' || round || ':' || coalesce(blocking, '-') || ':' || coalesce(nits, '-'), ' ') FROM (SELECT * FROM ctx_review WHERE session IN ('agent-q1', 'agent-q2', 'agent-q3', 'agent-q4') ORDER BY session)")" = \
+  "agent-q1:$RVA:verdict:-:1:-:- agent-q2:$RVA:full:abc124:2:0:0 agent-q3:$RVR:verdict:-:1:-:- agent-q4:$RVR:full:abc125:3:0:1" ] || \
+  fail "review: quoted and fenced lines: $(rsql "SELECT session, verdict, form, checkin, round, blocking, nits FROM ctx_review WHERE session LIKE 'agent-q%'")"
+# a transcript rewritten in place, at the same size or larger, is read again from the start
+mk "$RV/-w-rv/rv-5/subagents/agent-s5.jsonl" s5 /w/rv '[["Review one", [["text", "REQUEST_CHANGES"]]], ["Review it again", [["text", "APPROVE_WITH_NITS"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+python3 - "$RV/-w-rv/rv-5/subagents/agent-s5.jsonl" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+open(p, "w").write(s.replace('"REQUEST_CHANGES"', '"APPROVE.       "'))
+PYEOF
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(turn || ':' || verdict, ' ') FROM (SELECT * FROM ctx_review WHERE session = 'agent-s5' ORDER BY turn)")" = "0:$RVA 1:$RVN" ] || fail "review: rewritten at the same size: $(rsql "SELECT turn, verdict FROM ctx_review WHERE session = 'agent-s5'")"
+python3 - "$RV/-w-rv/rv-5/subagents/agent-s5.jsonl" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+open(p, "w").write(s.replace('"APPROVE.       "', '"REQUEST_CHANGES"').replace("10:00:00Z", "11:00:00Z", 1))
+PYEOF
+mk "$RV/-w-rv/rv-5/subagents/agent-s5.jsonl" s5 /w/rv '[["Review the last fix", [["text", "APPROVE"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(turn || ':' || verdict, ' ') FROM (SELECT * FROM ctx_review WHERE session = 'agent-s5' ORDER BY turn)")" = "0:$RVR 1:$RVN 2:$RVA" ] || fail "review: rewritten larger: $(rsql "SELECT turn, verdict FROM ctx_review WHERE session = 'agent-s5'")"
+# forget and exclude take the places kept in the transcripts too
+"$CTX" exclude /w/rv >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE folder = '-w-rv'") $(rsql "SELECT count(*) FROM ctx_review WHERE folder = '-w-rv'")" = "0 0" ] || fail "review: exclude takes the places kept: $(rsql "SELECT path FROM ctx_review_read")"
+"$CTX" exclude --remove /w/rv >/dev/null
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE parent = 'rv-5'")" -gt 0 ] || fail "review: read again once included"
+"$CTX" forget rv-5 >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE parent = 'rv-5' OR path LIKE '%/rv-5/%'") $(rsql "SELECT count(*) FROM ctx_review WHERE parent = 'rv-5'")" = "0 0" ] || fail "review: forget takes the places kept: $(rsql "SELECT path FROM ctx_review_read")"
 
 # Antigravity hooks: camelCase input (hookEventName, conversationId, toolCall, cwd/workspacePaths)
 # and Antigravity JSON output (injectSteps for SessionStart/PostInvocation, decision/reason for PreToolUse,

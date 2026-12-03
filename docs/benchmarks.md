@@ -45,6 +45,7 @@ This page lists what ctx has been measured to do. Every figure comes from a resu
 | A model judging rule proposals for the person | Failed its bar | Automatic adding stays imperfect, so ctx's automatic judge leans toward deleting: most proposals it dismisses, often as already covered, and every decision, kept or dismissed, is shown at session start, in ctx rules activity and on the decisions page, and reversible with ctx rules undo. |
 | Holding back a question the archive may answer | Failed its bar | The idea failed clearly. Three in four firings were irrelevant and one in twelve pointed at a conflicting answer, so the hook was removed before it shipped. |
 | Matching answers to the questions agents asked | Passed its bar | The record of questions and answers is consistent on a real archive. This checks that answers are attached to the right question, not that they were read correctly word for word. |
+| Reading reviewer reports into the review ledger | Passed its bar | All four bars pass. Verdicts are now read from where a report gives them rather than from its first verdict word, and held up on 50 fresh reports and on the cases that broke the first rule. None of the reports on record has the review line, so the streak and rounds per change rest on verdict words until reviewers write it. |
 | Hooks and commands on a real archive | Passed its bar | Every hook takes 4 to 30 ms at the median and none came near the bar; the slowest single run was the compaction brief at 62 ms. The brief used to take 0.4 to 1.2 s on its first run: to find the last landing the person reported it read the text of every typed turn in the archive. It now finds the session's own documents first and reads only their turns. The gate adds about 5 ms to a search or shell command, most of which is the cost of starting a process. The two listing commands are typed by a person, not run by a hook, and are slower. |
 | Hooks and commands on a real archive, machine heavily loaded | Failed its bar | At the median every hook takes under 50 ms even with the machine running at three times its capacity. The run failed its bar because the first compaction brief took 1.2 s. A second run on a quiet machine gave the same first-run figure, so that cost belongs to the brief and not to the load. |
 | Background work | No bar | Background work costs a few seconds of processor time an hour. The rebuild is a one-off of a few minutes when the index format changes. |
@@ -924,6 +925,43 @@ ctx decisions --all
 ```
 
 [Result file](../bench/results/decisions.json)
+
+### Reading reviewer reports into the review ledger
+
+Whether the hourly scan reads what reviewers returned correctly enough to count first-review yield and rounds per change, and what it costs the scan.
+
+- **Compared with:** the hand check, and the counts written into the rewritten reports
+- **Bar:** verdicts match on at least 48 of 50 real reports not used to write the rule; blocking counts exact on at least 19 of 20 reports in the line format; the hourly scan grows by no more than 5%; the three headline shares each within 10 points of the hand-labelled set. **Passed.**
+- **What it means:** All four bars pass. Verdicts are now read from where a report gives them rather than from its first verdict word, and held up on 50 fresh reports and on the cases that broke the first rule. None of the reports on record has the review line, so the streak and rounds per change rest on verdict words until reviewers write it.
+
+| Measure | Result |
+| --- | --- |
+| Verdicts matching a hand check, fresh reports | 50 of 50 (95% Wilson lower bound 93%) (29 ask for changes, 11 approve with nits, 10 approve; the earlier check's 49 of 50 is kept under conditions, with why it overstated) |
+| Reports missed among rounds that mention a verdict word | 0 of 25 (2 of the 25 are reviews that give their verdict in other words ("sound with changes", "no confirmed blockers"); the rest are not reviews) |
+| Hand-written verdict cases | 29 of 29 (7 non-reports read as none; 22 reports read right, 7 of them reworded from real reports whose first and last verdict words differ) |
+| Blocking counts exact on reports in the line format | 20 of 20 (31 blocking and 73 nit lines; verdict, round and nit count also exact on all 20) |
+| Hourly scan time, the ledger's share | 1.0% to 1.3% (0.10 to 0.14 s of 8.0 to 10.6 s scans; the first read of the whole history took 27.0 s, once, inside one scan's 60 s allowance) |
+| Reports read in full on the archive | 0 of 1,782 (no reviewer writes the review line yet; every report counts by its verdict) |
+| First reviews on the archive | 964: 6.1% approve, 28.9% with nits, 64.9% ask for changes (the first round's rule found 1,006: 7.5%, 29.6% and 62.9%; the proposal's parse found 6.5%, 30% and 64% of 906) |
+| The proposal's three headline shares against a hand-labelled set | behaviour or security 66% (95% Wilson 56 to 75) against 68%; style 2% (0.6 to 7) against 2.6%; lint-catchable 3% (1 to 8.5) against 3.3% (100 findings of the proposal's 762, hand-labelled, seed 20261203, stratified by project. The labeller had seen the model labels of one batch before sampling, so those labels are not fully blind. Whether a finding is real: real 34%, likely 52%, speculative 14%) |
+
+Measured 2026-12-03; check-in 9d47b52d3b1e; good until 2027-03-03.
+
+- build: ctx at check-in 9d47b52d3b1e on the review-ledger branch, run against copies of the live archive made with sqlite3 .backup; the live archive was never opened by it
+- archive: the scan read every Claude Code subagent transcript on the machine, scratch folders under /private/tmp left out: 1,782 reports from 29 projects, 11 June to 3 December 2026
+- verdicts: 50 reports drawn at random (seed 20261204) from the 1,527 whose reviewers were in neither earlier sample nor among the 50 reports whose first and last verdict words differ, which the rule was tuned on. The implementer, not the person, read each report's whole final message and judged its verdict; the parsed verdict was printed after the message, so the check was not blind. A report giving several verdicts for several changes was judged by the gravest. Separately, 25 rounds drawn at random (seed 20261205) from the 195 whose final message mentions approve or request changes but that the parser did not read as reports were read whole, to find reports it missed
+- blocking counts: 20 real reports from that sample, 14 asking for changes and 6 approving with nits, rewritten by adding a review line and one finding line per finding the reviewer raised, labelled as the reviewer labelled it. The lines are written six ways: plain, in a code fence, as bullets, numbered, in backticks, and with bold labels; 12 of the 104 paths carry a line range and 2 none. The fixtures and the parser have the same author; the parser learned numbered lists and bold labels while the fixtures were being written, before this run. Rerun on 9d47b52d3b1e: the first build of this round read the fenced lines as code and lost 4 of the 20, which the fix and a test now cover
+- scan time: a build of 9d47b52d3b1e that times the ledger's part of ctx scan, run 5 times on fresh copies of an archive whose archive and ledger were last scanned about 35 minutes earlier; the share is the ledger's time over the rest of the scan
+- bars: taken from the approved proposal and the brief before any run; this file was written after the verdict check and before the other runs
+- labels: a separate pass labelled 100 findings drawn from the proposal's 762 by hand, with category, the cheapest check that could catch it, and whether it is real
+- fixtures: 29 single-round reports in test/run.sh, written for this round and not taken from the reviewer's 18: negation, a quoted rubric, code spans and blocks, several verdicts, lower and title case, hyphens, Verdict lines, conditions, lists of choices, non-reports; 7 of them reworded from real reports whose first and last verdict words differ
+- earlier verdict check: the first round found 49 of 50 with a rule that took the first verdict word. That overstated it: the 50 were drawn only from what the parser had read as reports, so a report it missed or a non-report it counted could not show up as a miss; the check read each report's opening and its lines naming a verdict, not the whole message; and the reports the rule gets wrong are about 3% of the archive (50 of 1,798 have differing first and last verdict words), so 50 draws expect one or two. The reviewer's 18 hand-written reports, aimed at those cases, found 7 read right
+
+```sh
+make ctx && sqlite3 ~/.ctx/ctx.sqlite ".backup COPY" && CTX_DB=COPY ./ctx scan && CTX_DB=COPY ./ctx review; the hand check reads each sampled report's final message from its transcript
+```
+
+[Result file](../bench/results/review-ledger.json)
 
 ## Speed
 

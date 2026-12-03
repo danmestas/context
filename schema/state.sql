@@ -564,3 +564,70 @@ CREATE TABLE IF NOT EXISTS ctx_limit(
   source    TEXT NOT NULL,        -- codex, statusline
   PRIMARY KEY (account, window, at)
 ) STRICT, WITHOUT ROWID;
+
+-- The review ledger. The hourly scan reads what reviewers returned: the final message of each
+-- round of a subagent's or teammate's transcript that names a verdict, APPROVE, APPROVE_WITH_NITS
+-- or REQUEST_CHANGES. One row per review round. form is full when the report has a line
+-- `review: PROJECT CHECKIN round N VERDICT`, and verdict when it is counted by its verdict word
+-- alone. round is the report's own, else the round its prompt names, else the reviewer's nth
+-- report. blocking and nits count its `finding:` lines, NULL when it has none and no review line,
+-- or when unparsed counts some it could not read. landed is 1 for a review made
+-- after the change landed. Cost is ctx_usage's, under the same session and parent.
+CREATE TABLE IF NOT EXISTS ctx_review(
+  id       INTEGER PRIMARY KEY,
+  harness  TEXT NOT NULL,
+  session  TEXT NOT NULL,      -- the reviewer's, as ctx_usage names it
+  parent   TEXT NOT NULL,      -- the session that started it
+  turn     INTEGER NOT NULL,   -- which round of the reviewer's transcript, from 0
+  folder   TEXT NOT NULL,      -- the transcript folder, for ctx exclude
+  project  TEXT NOT NULL,
+  checkin  TEXT,
+  round    INTEGER NOT NULL,
+  verdict  TEXT NOT NULL CHECK (verdict IN ('APPROVE', 'APPROVE_WITH_NITS', 'REQUEST_CHANGES')),
+  form     TEXT NOT NULL CHECK (form IN ('full', 'verdict')),
+  blocking INTEGER,
+  nits     INTEGER,
+  unparsed INTEGER NOT NULL DEFAULT 0, -- finding: lines that could not be read
+  landed   INTEGER NOT NULL DEFAULT 0 CHECK (landed IN (0, 1)),
+  at       TEXT NOT NULL,
+  UNIQUE (harness, session, parent, turn)
+) STRICT;
+CREATE INDEX IF NOT EXISTS ctx_review_parent ON ctx_review(parent);
+
+-- One row per `finding: blocking|nit PATH:LINE CLASS | TEXT` line of a report, in its order.
+-- confirmed names the failing test once a later report or the implementer's hand-in gives it.
+CREATE TABLE IF NOT EXISTS ctx_review_finding(
+  review    INTEGER NOT NULL REFERENCES ctx_review(id) ON DELETE CASCADE,
+  n         INTEGER NOT NULL,
+  label     TEXT NOT NULL CHECK (label IN ('blocking', 'nit')),
+  path      TEXT NOT NULL,
+  line      INTEGER,
+  class     TEXT NOT NULL,
+  text      TEXT NOT NULL,
+  confirmed TEXT,
+  PRIMARY KEY (review, n)
+) STRICT, WITHOUT ROWID;
+
+-- One row per defect found in a change after it landed: the check-in at fault, its ticket, and
+-- whether that landing was reviewed (1) or skipped (0).
+CREATE TABLE IF NOT EXISTS ctx_review_escape(
+  id       INTEGER PRIMARY KEY,
+  project  TEXT NOT NULL,
+  checkin  TEXT NOT NULL,
+  ticket   TEXT,
+  reviewed INTEGER NOT NULL CHECK (reviewed IN (0, 1)),
+  at       TEXT NOT NULL
+) STRICT;
+
+-- How far each subagent transcript has been read for the ledger: the byte after the last whole
+-- line, the round open there (-1 before the first prompt), and as JSON where that round's final
+-- messages so far are in the transcript, never their text, with the hash of the head read.
+CREATE TABLE IF NOT EXISTS ctx_review_read(
+  path    TEXT PRIMARY KEY,
+  folder  TEXT NOT NULL,
+  parent  TEXT NOT NULL,
+  session TEXT NOT NULL,
+  offset  INTEGER NOT NULL,
+  turn    INTEGER NOT NULL,
+  state   TEXT
+) STRICT, WITHOUT ROWID;
