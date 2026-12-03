@@ -5964,6 +5964,10 @@ CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
 [ "$(rsql "SELECT group_concat(turn || ':' || coalesce(blocking, '-') || ':' || coalesce(nits, '-') || ':' || unparsed, ' ') FROM (SELECT * FROM ctx_review WHERE session = 'agent-s4' ORDER BY turn)")" = "0:1:1:0 1:-:-:1" ] || \
   fail "review: an unread finding line: $(rsql "SELECT * FROM ctx_review WHERE session = 'agent-s4'")"
 "$CTX" review | grep -q '^1 finding line could not be read, in 1 report' || fail "review: says what it could not read: $("$CTX" review)"
+# the lines are read in a code block too, where a verdict word is not
+mk "$RV/-w-rv/rv-5/subagents/agent-s7.jsonl" s7 /w/rv '[["Review the lock", [["text", "Findings below.\n\n```\nreview: rv abc123 round 1 REQUEST_CHANGES\nfinding: blocking src/a.c:1 race | two writers\n```"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT verdict || ':' || form || ':' || blocking FROM ctx_review WHERE session = 'agent-s7'")" = "$RVR:full:1" ] || fail "review: lines in a code block: $(rsql "SELECT * FROM ctx_review WHERE session = 'agent-s7'")"
 # a transcript rewritten in place, at the same size or larger, is read again from the start
 mk "$RV/-w-rv/rv-5/subagents/agent-s5.jsonl" s5 /w/rv '[["Review one", [["text", "REQUEST_CHANGES"]]], ["Review it again", [["text", "APPROVE_WITH_NITS"]]]]'
 CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null

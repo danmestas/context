@@ -19320,8 +19320,8 @@ static int review_finding_line(const char *p, const char *end, review_report *r)
 }
 
 /* A report's lines, and its verdict: the review line's; else the Verdict line's; else that of a line
- * starting with one; else one standing on its own. Code blocks and quoted lines say none. More than
- * one at a level gives the gravest. */
+ * starting with one; else one standing on its own. Code blocks and quoted lines name no verdict but
+ * may hold the lines. More than one at a level gives the gravest. */
 static int review_parse(const char *s, review_report *r) {
   memset(r, 0, sizeof *r);
   size_t n = strlen(s);
@@ -19334,10 +19334,7 @@ static int review_parse(const char *s, review_report *r) {
     const char *next = end < s + n ? end + 1 : end;
     while (l < end && (*l == ' ' || *l == '\t')) l++;
     if (end - l >= 3 && (!memcmp(l, "```", 3) || !memcmp(l, "~~~", 3))) fence = !fence, l = end; /* the fence line itself */
-    if (fence || (l < end && *l == '>')) { /* code and quotes say nothing */
-      l = next;
-      continue;
-    }
+    int quoted = fence || (l < end && *l == '>'); /* code and quotes name no verdict, but may hold the lines */
     while (end > l && strchr(" \t\r*`", end[-1])) end--; /* markup closing the line */
     while (l < end && strchr(" \t-*>`#", *l)) l++;     /* and opening it, with a list number */
     const char *num = l;
@@ -19370,7 +19367,7 @@ static int review_parse(const char *s, review_report *r) {
       const char *p = l + 8;
       while (p < end && strchr("*`", *p)) p++;
       if (!review_finding_line(p, end, r)) r->unparsed++;
-    } else if (end > l) {
+    } else if (!quoted && end > l) {
       size_t m = (size_t)(end - l);
       if (m + 1 > cap) {
         char *g = realloc(c, cap = m + 1);
