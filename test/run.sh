@@ -3856,7 +3856,7 @@ CLAUDE_CONFIG_DIR="$XC" "$CTX" scan >/dev/null
 "$CTX" forget 5e550000-0000-0000-0000-00000000000 2>/dev/null && fail "an ambiguous prefix is refused"
 export CTX_DB="$T/rebuild.sqlite"
 "$CTX" init >/dev/null
-[ "$("$CTX" sql "PRAGMA user_version")" = 26 ] || fail "a new file is at the current version"
+[ "$("$CTX" sql "PRAGMA user_version")" = 27 ] || fail "a new file is at the current version"
 [ "$("$CTX" sql "SELECT value FROM ctx_meta WHERE key='derived_version'")" = 7 ] || fail "derived version recorded"
 printf '{"uuid":"rb-1","timestamp":"2026-09-01T10:00:00Z","cwd":"/w/rb","message":{"role":"user","content":"the capybara rollout"}}\n{"uuid":"rb-2","timestamp":"2026-09-01T10:00:05Z","cwd":"/w/rb","message":{"role":"assistant","content":"rolled out the capybara"}}\n' > "$T/ab12cd99-rb.jsonl"
 "$CTX" archive "$T/ab12cd99-rb.jsonl" >/dev/null
@@ -3878,7 +3878,7 @@ grep -q 'rebuilding it once' "$T/rb.err" || fail "an old index is rebuilt on ope
 "$CTX" sql "DROP TABLE ctx_meta" >/dev/null; "$CTX" sql "PRAGMA user_version = 1" >/dev/null
 "$CTX" search --all capybara 2>"$T/rb3.err" | grep -q capybara || fail "an unversioned file still works"
 [ -s "$T/rb3.err" ] && fail "an unversioned file is upgraded without a rebuild"
-[ "$("$CTX" sql "PRAGMA user_version")" = 26 ] || fail "and is marked current"
+[ "$("$CTX" sql "PRAGMA user_version")" = 27 ] || fail "and is marked current"
 
 # Docs tickets: every documentation problem ctx finds becomes a ticket, once each, without the
 # person's sign-off, and the overview shows who holds it and carries a prod to that session.
@@ -4337,6 +4337,196 @@ grep -Eq '^ok +wake +5 watched tickets closed in the last 30 days; 7 of 7 watchi
 mkdir -p "$T/wscan"
 "$CTX" scan "$T/wscan" >/dev/null 2>&1 || true
 [ "$("$CTX" sql "SELECT count(*) FROM ctx_ticket_watch WHERE session IN ('sess-gone', 'sess-u')")" = 0 ] && [ "$(nwatch "$WL" sess-l)" = 1 ] || fail "the scan prunes watches over 30 days old, and only those: $("$CTX" sql "SELECT * FROM ctx_ticket_watch")"
+# Invariants: a short list per project of things that must hold, kept as rules from ctx remember
+# marked as invariants. They come with every ticket show and claim in their project, ctx
+# invariants prints them for a brief, and a session or subagent starting in the project is given
+# them. They never reach another project.
+INV_DB=$CTX_DB
+export CTX_DB="$T/inv.sqlite"
+"$CTX" init >/dev/null
+mkdir -p "$T/inv/acme" "$T/inv/beta" "$T/inv/gamma"
+IA=$(cd "$T/inv/acme" && pwd -P); IB=$(cd "$T/inv/beta" && pwd -P); IG=$(cd "$T/inv/gamma" && pwd -P)
+"$CTX" remember "Never land without CI green" --project acme --invariant > "$T/inv.out" || fail "remember --invariant"
+grep -q '^[0-9a-f]\{12\} acme invariant$' "$T/inv.out" || fail "remember says it saved an invariant: $(cat "$T/inv.out")"
+I1=$(cut -d' ' -f1 "$T/inv.out")
+"$CTX" remember "The schema change ships with up and down scripts" --project acme --invariant >/dev/null
+"$CTX" remember "Prefer short check-in comments" --project acme >/dev/null
+"$CTX" remember "Beta keeps its own invariant" --project beta --invariant >/dev/null
+if "$CTX" remember "An invariant everywhere" --invariant --global 2> "$T/inv.err"; then fail "an invariant for every project is refused"; fi
+grep -q 'one project' "$T/inv.err" || fail "and says an invariant belongs to one project: $(cat "$T/inv.err")"
+if "$CTX" remember "An invariant everywhere" --invariant --project '*' 2>/dev/null; then fail "an invariant for '*' is refused"; fi
+"$CTX" rules --all | grep -q 'An invariant everywhere' && fail "a refused invariant saves nothing"
+"$CTX" rules --project acme | grep -q "^$I1  acme invariant  Never land without CI green$" || fail "ctx rules marks an invariant: $("$CTX" rules --project acme)"
+"$CTX" invariants --project acme > "$T/inv.brief"
+head -1 "$T/inv.brief" | grep -q '^Invariants for acme' || fail "the block names its project: $(cat "$T/inv.brief")"
+grep -q "^- Never land without CI green ($I1)$" "$T/inv.brief" && grep -q '^- The schema change ships with up and down scripts' "$T/inv.brief" || fail "the block lists each invariant: $(cat "$T/inv.brief")"
+grep -q 'Prefer short\|Beta keeps' "$T/inv.brief" && fail "the block holds only this project's invariants: $(cat "$T/inv.brief")"
+"$CTX" invariants --project beta | grep -q 'Never land' && fail "an invariant never reaches another project"
+[ -z "$("$CTX" invariants --project gamma)" ] || fail "a project with none prints nothing"
+(cd "$IA" && "$CTX" invariants) | grep -q 'Never land' || fail "ctx invariants takes the project from where it runs"
+# At most five a project, so the list stays short enough to be read.
+for n in 3 4 5; do "$CTX" remember "Acme invariant $n" --project acme --invariant >/dev/null || fail "invariant $n of 5"; done
+if "$CTX" remember "Acme invariant 6" --project acme --invariant 2> "$T/inv.err"; then fail "a sixth invariant is refused"; fi
+grep -q 'acme already has 5 invariants' "$T/inv.err" || fail "and says the cap: $(cat "$T/inv.err")"
+"$CTX" rules --all | grep -q 'Acme invariant 6' && fail "a refused sixth saves nothing"
+IP=$("$CTX" rules --project acme | awk '/Prefer short/ { print $1 }')
+if "$CTX" rules mark "$IP" --invariant 2>/dev/null; then fail "marking is refused at the cap too"; fi
+I5=$("$CTX" rules --project acme | awk '/Acme invariant 5/ { print $1 }')
+"$CTX" rules retire "$I5" --reason "test" >/dev/null
+"$CTX" invariants --project acme | grep -q 'Acme invariant 5' && fail "a retired invariant is not shown"
+"$CTX" rules mark "$IP" --invariant | grep -q "^$IP is an invariant of acme$" || fail "an existing rule is marked an invariant"
+"$CTX" invariants --project acme | grep -q 'Prefer short check-in comments' || fail "a marked rule is listed"
+"$CTX" rules mark "$IP" --no-invariant | grep -q "^$IP is a rule of acme$" || fail "and unmarked"
+"$CTX" invariants --project acme | grep -q 'Prefer short' && fail "an unmarked rule leaves the list"
+"$CTX" rules --project acme | grep -q "^$IP  acme  Prefer short" || fail "an unmarked rule stays a rule"
+"$CTX" rules restore "$I5" >/dev/null
+"$CTX" invariants --project acme | grep -q 'Acme invariant 5' || fail "a restored invariant is listed again"
+# Every way back to active keeps the cap: a restore past it is refused and changes nothing, and a
+# retired rule must be restored before it is marked.
+"$CTX" rules retire "$I5" --reason "cap test" >/dev/null
+I5B=$("$CTX" remember "Acme invariant 5b" --project acme --invariant | cut -d' ' -f1)
+if "$CTX" rules restore "$I5" 2> "$T/inv.err"; then fail "restoring a sixth invariant is refused"; fi
+grep -q 'acme already has 5 invariants' "$T/inv.err" || fail "and says the cap: $(cat "$T/inv.err")"
+"$CTX" rules show "$I5" | grep -q '^status: retired' || fail "a refused restore leaves the rule retired"
+[ "$("$CTX" invariants --project acme | grep -c '^- ')" = 5 ] || fail "five stay active: $("$CTX" invariants --project acme)"
+"$CTX" rules retire "$IP" --reason "mark test" >/dev/null
+if "$CTX" rules mark "$IP" --invariant 2> "$T/inv.err"; then fail "a retired rule is not marked"; fi
+grep -q 'restore it first' "$T/inv.err" || fail "and says to restore it first: $(cat "$T/inv.err")"
+"$CTX" rules restore "$IP" >/dev/null
+# A plain rule retired and restored in an archive with no global instructions (this one has none).
+IPL=$("$CTX" remember "A plain rule to restore" --project gamma | cut -d' ' -f1)
+"$CTX" rules retire "$IPL" --reason "test" >/dev/null
+"$CTX" rules restore "$IPL" 2> "$T/inv.err" | grep -q "^$IPL restored" || fail "restore works with no global instructions: $(cat "$T/inv.err")"
+# One line of at most 240 bytes, so an invariant is always served whole.
+if "$CTX" remember "$(python3 -c 'print("x" * 241)')" --project beta --invariant 2> "$T/inv.err"; then fail "a long invariant is refused"; fi
+grep -q 'one line of at most 240 bytes' "$T/inv.err" || fail "and says the limit: $(cat "$T/inv.err")"
+if "$CTX" remember "$(printf 'first line\nsecond line')" --project beta --invariant 2>/dev/null; then fail "a multi-line invariant is refused"; fi
+ILONG=$("$CTX" remember "$(python3 -c 'print("y" * 300)')" --project beta | cut -d' ' -f1)
+if "$CTX" rules mark "$ILONG" --invariant 2> "$T/inv.err"; then fail "a long rule is not marked"; fi
+grep -q 'one line of at most 240 bytes' "$T/inv.err" || fail "and marking says the limit: $(cat "$T/inv.err")"
+IW="Whole: $(python3 -c 'print("z" * 225)')"
+"$CTX" remember "$IW" --project beta --invariant >/dev/null || fail "an invariant of 232 bytes is kept"
+"$CTX" invariants --project beta | grep -qF -- "- $IW (" || fail "and served whole, past the 200 bytes of a title: $("$CTX" invariants --project beta)"
+IGL=$("$CTX" remember "A rule for every project" --global | cut -d' ' -f1)
+if "$CTX" rules mark "$IGL" --invariant 2> "$T/inv.err"; then fail "a rule for every project cannot be an invariant"; fi
+if "$CTX" rules move "$I1" --project '*' 2> "$T/inv.err"; then fail "an invariant cannot move to every project"; fi
+grep -q 'invariant' "$T/inv.err" || fail "and says why: $(cat "$T/inv.err")"
+# Undoing the scope judge's move of a rule now an invariant would put it on '*': refused.
+"$CTX" sql "INSERT INTO ctx_project(root, project) VALUES ('$IA', 'acme'), ('$IB', 'beta')" >/dev/null
+ISJ=$("$CTX" remember "Moved here by the judge" --project beta --invariant | cut -d' ' -f1)
+"$CTX" sql "INSERT INTO ctx_scope_judged(key, rule_hash, decision, project, title, why, model, at) VALUES ('manual:$ISJ', 'h', 'project', 'beta', 't', 'w', 'm', datetime('now'))" >/dev/null
+SJ=$("$CTX" sql "SELECT id FROM ctx_scope_judged WHERE key = 'manual:$ISJ'")
+if "$CTX" rules undo "s$SJ" 2> "$T/inv.err"; then fail "undoing a move of what is now an invariant is refused"; fi
+grep -q "ctx rules mark $ISJ --no-invariant" "$T/inv.err" || fail "and says how to unmark it first: $(cat "$T/inv.err")"
+"$CTX" rules --project beta | grep -q "^$ISJ  beta invariant  Moved here" || fail "the invariant stays where it is"
+# Moving an invariant into a project at its cap is refused.
+if "$CTX" rules move "$ISJ" --project acme 2> "$T/inv.err"; then fail "a move past the cap is refused"; fi
+grep -q 'acme already has 5 invariants' "$T/inv.err" || fail "and says the cap: $(cat "$T/inv.err")"
+"$CTX" invariants --project beta | grep -q 'Never land' && fail "nothing leaked to beta"
+# A plain rule saying the same thing never collapses an invariant into itself.
+"$CTX" rules retire "$I5B" --reason "room" >/dev/null
+"$CTX" remember "Keep the changelog current" --project acme >/dev/null
+IC=$("$CTX" remember "Keep the changelog current" --project acme --invariant | cut -d' ' -f1)
+"$CTX" rules collapse --dry-run | grep -q "would collapse manual:$IC " && fail "an invariant is never collapsed into a plain copy"
+# Tickets: show and claim carry the ticket's project's invariants, and only those.
+TA=$("$CTX" ticket new "Acme job" --project acme)
+TB=$("$CTX" ticket new "Beta job" --project beta)
+CTX_SESSION=sess-iv "$CTX" ticket show "$TA" > "$T/inv.show"
+grep -q '^Invariants for acme' "$T/inv.show" && grep -q 'Never land without CI green' "$T/inv.show" || fail "ticket show carries the invariants: $(cat "$T/inv.show")"
+grep -q 'Beta keeps' "$T/inv.show" && fail "ticket show carries only its project's"
+"$CTX" ticket show "$TB" > "$T/inv.show"
+grep -q 'Beta keeps its own invariant' "$T/inv.show" && ! grep -q 'Never land' "$T/inv.show" || fail "a beta ticket carries beta's: $(cat "$T/inv.show")"
+CTX_SESSION=sess-iv "$CTX" ticket claim "$TA" --as worker-iv > "$T/inv.claim"
+grep -q "^$TA claim$" "$T/inv.claim" && grep -q 'Never land without CI green' "$T/inv.claim" || fail "a claim carries the invariants: $(cat "$T/inv.claim")"
+# Session and subagent start: the hook ctx rules offer gives them, once, in their own block.
+ictx() { python3 -c 'import json, sys; t = open(sys.argv[1], encoding="utf-8").read(); print(json.loads(t)["hookSpecificOutput"]["additionalContext"] if t.strip() else "")' "$1"; }
+printf '{"hook_event_name":"SessionStart","source":"startup","session_id":"sess-is","cwd":"%s"}' "$IA" | (cd "$IA" && "$CTX" rules offer) > "$T/inv.ss"
+ictx "$T/inv.ss" > "$T/inv.ssc"
+[ "$(grep -c 'Never land without CI green' "$T/inv.ssc")" = 1 ] && grep -q '^Invariants for acme' "$T/inv.ssc" || fail "session start gives the invariants once: $(cat "$T/inv.ssc")"
+grep -q 'Beta keeps' "$T/inv.ssc" && fail "session start gives only its project's"
+printf '{"hook_event_name":"SubagentStart","agent_type":"implementer","session_id":"sess-is","cwd":"%s"}' "$IA" | (cd "$IA" && "$CTX" rules offer) > "$T/inv.sub"
+ictx "$T/inv.sub" > "$T/inv.subc"
+grep -q 'Never land without CI green' "$T/inv.subc" && grep -q 'The schema change ships' "$T/inv.subc" || fail "a subagent is given the invariants: $(cat "$T/inv.sub")"
+grep -q 'Beta keeps\|Standing rules' "$T/inv.subc" && fail "a subagent gets only its project's invariants and no rules"
+printf '{"hook_event_name":"SubagentStart","session_id":"sess-ib","cwd":"%s"}' "$IB" | (cd "$IB" && "$CTX" rules offer) > "$T/inv.sub"
+ictx "$T/inv.sub" | grep -q 'Beta keeps' && ! ictx "$T/inv.sub" | grep -q 'Never land' || fail "a beta subagent gets beta's: $(cat "$T/inv.sub")"
+printf '{"hook_event_name":"SubagentStart","session_id":"sess-ig","cwd":"%s"}' "$IG" | (cd "$IG" && "$CTX" rules offer) > "$T/inv.sub"
+[ ! -s "$T/inv.sub" ] || fail "a subagent in a project with no invariants and no sessions is told nothing: $(cat "$T/inv.sub")"
+"$CTX" invariants --project acme >/dev/null
+# Each serving is recorded, by way and by session, with the time it added: a line beside the
+# archive, which the scan folds into ctx_invariant_served, so no hook writes the archive.
+iscan() { mkdir -p "$T/inv/scan"; "$CTX" scan "$T/inv/scan" >/dev/null 2>&1 || true; }
+[ -s "$CTX_DB.served" ] || fail "servings are written beside the archive"
+"$CTX" doctor > "$T/inv.doc0" || true
+grep -Eq '^ok +invariants +.* subagent [1-9]' "$T/inv.doc0" || fail "doctor counts servings not yet folded: $(cat "$T/inv.doc0")"
+iscan
+[ ! -s "$CTX_DB.served" ] || fail "the scan folds the servings in"
+[ "$("$CTX" sql "SELECT group_concat(via, ',') FROM (SELECT DISTINCT via FROM ctx_invariant_served ORDER BY via)")" = "brief,claim,session,show,subagent" ] || fail "every way is recorded: $("$CTX" sql "SELECT * FROM ctx_invariant_served")"
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_invariant_served WHERE project = 'beta'")" = 5 ] || fail "beta's servings are beta's"
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_invariant_served WHERE us IS NULL OR us < 0 OR n < 1")" = 0 ] || fail "each serving has its count and its time"
+"$CTX" doctor > "$T/inv.doc" || true
+grep -Eq '^ok +invariants +[0-9]+ in 2 projects; served [0-9]+ times in the last 30 days to [0-9]+ sessions? \(ticket show [0-9]+, claim [0-9]+, brief [0-9]+, session start [0-9]+, subagent [0-9]+\), adding a median of [0-9.]+ ms, p95 [0-9.]+ ms$' "$T/inv.doc" || fail "doctor reports the figures: $(cat "$T/inv.doc")"
+# The off switch: nothing is served or recorded, and doctor says so.
+"$CTX" invariants --off | grep -q '^invariants are off' || fail "invariants --off says so"
+iscan
+NSERVED=$("$CTX" sql "SELECT count(*) FROM ctx_invariant_served")
+"$CTX" ticket show "$TA" | grep -q 'Never land' && fail "ticket show carries none while off"
+[ -z "$("$CTX" invariants --project acme 2> "$T/inv.err")" ] && grep -q 'ctx invariants --on' "$T/inv.err" || fail "ctx invariants prints none while off, and says how to turn them on: $(cat "$T/inv.err")"
+printf '{"hook_event_name":"SubagentStart","session_id":"sess-is","cwd":"%s"}' "$IA" | (cd "$IA" && "$CTX" rules offer) > "$T/inv.sub"
+grep -q 'Never land' "$T/inv.sub" && fail "a subagent is given none while off"
+iscan
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_invariant_served")" = "$NSERVED" ] || fail "nothing is recorded while off"
+"$CTX" doctor | grep -Eq '^ok +invariants +off \(ctx invariants --on\); ' || fail "doctor says when invariants are off: $("$CTX" doctor)"
+"$CTX" invariants --on | grep -q '^invariants are on' || fail "invariants --on says so"
+"$CTX" ticket show "$TA" | grep -q 'Never land' || fail "served again once on"
+# While off, session start still lists them, as ordinary rules.
+"$CTX" invariants --off >/dev/null
+printf '{"hook_event_name":"SessionStart","source":"startup","session_id":"sess-io","cwd":"%s"}' "$IA" | (cd "$IA" && "$CTX" rules offer) > "$T/inv.ss"
+ictx "$T/inv.ss" | grep -q 'Never land without CI green' && ! ictx "$T/inv.ss" | grep -q '^Invariants for' || fail "off, they are ordinary rules at session start: $(cat "$T/inv.ss")"
+"$CTX" invariants --on >/dev/null
+# A hook never waits on the archive to record a serving: under a held write lock SubagentStart
+# answers at once, and the serving is still kept.
+python3 -c 'import sqlite3, sys, time; c = sqlite3.connect(sys.argv[1]); c.execute("BEGIN IMMEDIATE"); c.execute("INSERT INTO ctx_meta(key, value) VALUES (?, 1)", ("inv-lock",)); time.sleep(3)' "$CTX_DB" &
+ILOCK=$!
+sleep 1
+s0=$(python3 -c 'import time; print(time.time())')
+printf '{"hook_event_name":"SubagentStart","session_id":"sess-lock","cwd":"%s"}' "$IA" | (cd "$IA" && "$CTX" rules offer) > "$T/inv.sub"
+s1=$(python3 -c 'import time; print(time.time())')
+wait "$ILOCK"
+grep -q 'Never land' "$T/inv.sub" || fail "the subagent is served under a lock"
+python3 -c 'import sys; sys.exit(0 if float(sys.argv[2]) - float(sys.argv[1]) < 0.15 else 1)' "$s0" "$s1" || fail "and the hook does not wait on the lock: $s0 $s1"
+grep -q ' sess-lock ' "$CTX_DB.served" || fail "the serving under the lock is kept: $(cat "$CTX_DB.served")"
+# Bytes that are not UTF-8, and DEL, never break a hook's JSON, in an invariant or any rule.
+"$CTX" remember "$(printf 'Bad byte \377 in an invariant, DEL \177 too')" --project gamma --invariant >/dev/null
+"$CTX" remember "$(printf 'Bad byte \376 in a plain rule')" --project gamma >/dev/null
+cat > "$T/inv-u8.py" <<'PY'
+import json, sys
+c = json.loads(open(sys.argv[1], encoding="utf-8").read())["hookSpecificOutput"]["additionalContext"]
+assert "Bad byte \ufffd in an invariant, DEL  too" in c, c
+assert "\x7f" not in c, c
+if sys.argv[2] == "SessionStart":
+    assert "Bad byte \ufffd in a plain rule" in c, c
+PY
+for ev in SessionStart SubagentStart; do
+  printf '{"hook_event_name":"%s","source":"startup","session_id":"sess-u8","cwd":"%s"}' "$ev" "$IG" | (cd "$IG" && "$CTX" rules offer) > "$T/inv.u8"
+  python3 "$T/inv-u8.py" "$T/inv.u8" "$ev" || fail "the hook's JSON parses with bad bytes ($ev): $(cat "$T/inv.u8")"
+done
+# The scan lets go of servings over 30 days old.
+"$CTX" sql "UPDATE ctx_invariant_served SET at = datetime('now', '-31 days') WHERE via = 'brief'" >/dev/null
+mkdir -p "$T/inv/scan"
+"$CTX" scan "$T/inv/scan" >/dev/null 2>&1 || true
+[ "$("$CTX" sql "SELECT count(*) FROM ctx_invariant_served WHERE via = 'brief'")" = 0 ] && [ "$("$CTX" sql "SELECT count(*) FROM ctx_invariant_served")" -gt 0 ] || fail "the scan prunes servings over 30 days old, and only those"
+# On an archive from before invariants, the hook still answers and changes nothing.
+"$CTX" sql "PRAGMA wal_checkpoint(TRUNCATE)" >/dev/null
+cp "$CTX_DB" "$T/inv-old.sqlite"
+python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript("DROP TABLE ctx_invariant; DROP TABLE ctx_invariant_served; PRAGMA user_version = 26"); c.close()' "$T/inv-old.sqlite"
+for ev in SessionStart SubagentStart; do
+  printf '{"hook_event_name":"%s","session_id":"sess-io","cwd":"%s"}' "$ev" "$IA" | (cd "$IA" && CTX_DB="$T/inv-old.sqlite" "$CTX" rules offer) > "$T/inv.old" 2> "$T/inv.olderr" || fail "rules offer exits 0 on an archive from before invariants ($ev)"
+  [ ! -s "$T/inv.olderr" ] || fail "and says nothing on stderr ($ev): $(cat "$T/inv.olderr")"
+  [ ! -s "$T/inv.old" ] || python3 -c "import json,sys; json.load(open(sys.argv[1]))" "$T/inv.old" || fail "and answers valid JSON ($ev)"
+done
+[ "$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT count(*) FROM sqlite_master WHERE name GLOB ?", ("ctx_invariant*",)).fetchone()[0])' "$T/inv-old.sqlite")" = 0 ] || fail "the hook does not migrate the archive"
+export CTX_DB="$INV_DB"
 # A docs ticket from docs check, worked the way the offer says: an agent session claims it, the
 # claim is recorded by hook post, and a prod sent afterwards reaches that session.
 DK=$("$CTX" sql "SELECT substr(ticket, 1, 10) FROM ctx_docs_ticket WHERE key LIKE 'check:dp:%adr-001-queues.md:deadlink:missing.md'")
@@ -5438,12 +5628,12 @@ CTX_NOW=2026-11-21T12:00:00Z "$CTX" usage handoff --recompute >/dev/null
 python3 "$M" make21 "$T/mig/e21.sqlite" test/v21-state.sql schema/index.sql "$(python3 "$M" q "$CTX_DB" "SELECT value FROM ctx_meta WHERE key = 'derived_version'")"
 python3 "$M" schema "$T/mig/e21.sqlite" "$T/mig/e21.schema"
 # refusals, and a plan that changes nothing without --yes
-"$CTX" migrate down 26 2>"$T/mig/err" && fail "migrate down to the archive's own version is refused"
-grep -q 'not above 26' "$T/mig/err" || fail "migrate: says why: $(cat "$T/mig/err")"
+"$CTX" migrate down 27 2>"$T/mig/err" && fail "migrate down to the archive's own version is refused"
+grep -q 'not above 27' "$T/mig/err" || fail "migrate: says why: $(cat "$T/mig/err")"
 "$CTX" migrate down 20 2>"$T/mig/err" && fail "migrate down with no script for the way is refused"
 grep -q 'no script from version 21 to 20' "$T/mig/err" || fail "migrate: names the missing script: $(cat "$T/mig/err")"
 "$CTX" migrate down 21 > "$T/mig/plan" || fail "migrate: the plan"
-grep -q '26-down.sql' "$T/mig/plan" && grep -q '25-down.sql' "$T/mig/plan" && grep -q '24-down.sql' "$T/mig/plan" && grep -q '23-down.sql' "$T/mig/plan" && grep -q '22-down.sql' "$T/mig/plan" && grep -q 'Run it again with --yes' "$T/mig/plan" || fail "migrate: the plan names each script: $(cat "$T/mig/plan")"
+grep -q '27-down.sql' "$T/mig/plan" && grep -q '26-down.sql' "$T/mig/plan" && grep -q '25-down.sql' "$T/mig/plan" && grep -q '24-down.sql' "$T/mig/plan" && grep -q '23-down.sql' "$T/mig/plan" && grep -q '22-down.sql' "$T/mig/plan" && grep -q 'Run it again with --yes' "$T/mig/plan" || fail "migrate: the plan names each script: $(cat "$T/mig/plan")"
 grep -q 'Any newer ctx run against this archive.*upgrades it again, so install the older ctx first' "$T/mig/plan" || fail "migrate: the plan says a newer ctx upgrades the archive again: $(cat "$T/mig/plan")"
 # every step is one transaction: when 22-down.sql fails, the later scripts' parts are undone too
 python3 "$M" run "$CTX_DB" /dev/stdin <<'EOF'
@@ -5451,11 +5641,29 @@ CREATE TRIGGER mig_hold BEFORE DELETE ON ctx_meta WHEN old.key GLOB 'plan-told:*
 EOF
 "$CTX" migrate down 21 --yes >/dev/null 2>"$T/mig/err" && fail "migrate: a failing step fails the whole"
 grep -q 'nothing was changed' "$T/mig/err" || fail "migrate: says nothing was changed: $(cat "$T/mig/err")"
-[ "$(python3 "$M" q "$CTX_DB" "SELECT (SELECT user_version FROM pragma_user_version) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_account_seen') || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name = 'purpose') || ' ' || (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_scope_judged) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_usage_account') || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_ticket_watch')")" = "26 1 1 3 1 1 1" ] || fail "migrate: a failed run leaves the archive at 26 as it was"
+[ "$(python3 "$M" q "$CTX_DB" "SELECT (SELECT user_version FROM pragma_user_version) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_account_seen') || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name = 'purpose') || ' ' || (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_scope_judged) || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_usage_account') || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_ticket_watch') || ' ' || (SELECT count(*) FROM sqlite_master WHERE name = 'ctx_invariant_served')")" = "27 1 1 3 1 1 1 1" ] || fail "migrate: a failed run leaves the archive at 27 as it was"
 python3 "$M" run "$CTX_DB" /dev/stdin <<'EOF'
 DROP TRIGGER mig_hold;
 EOF
-[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 26 ] || fail "migrate: nothing changes without --yes"
+[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 27 ] || fail "migrate: nothing changes without --yes"
+# down one version: exactly the schema the up scripts make at 26, every version-26 table as it was;
+# an invariant stays a rule of its own project, and only of that project
+cp "$T/mig/e21.sqlite" "$T/mig/e26.sqlite"
+for v in 22 23 24 25 26; do python3 "$M" run "$T/mig/e26.sqlite" schema/migrate/$v-up.sql; done
+python3 "$M" schema "$T/mig/e26.sqlite" "$T/mig/e26.schema"
+cp "$CTX_DB" "$T/mig/r27.sqlite"
+CTX_DB="$T/mig/r27.sqlite" "$CTX" remember "the migration keeps this invariant" --project m --invariant >/dev/null
+CTX_DB="$T/mig/r27.sqlite" "$CTX" invariants --project m >/dev/null
+python3 "$M" dump-like "$T/mig/r27.sqlite" "$T/mig/d26.json" "$T/mig/e26.sqlite"
+CTX_DB="$T/mig/r27.sqlite" "$CTX" invariants --off >/dev/null
+CTX_DB="$T/mig/r27.sqlite" "$CTX" migrate down 26 --yes | grep -q 'at version 26' || fail "migrate down 26 --yes"
+[ "$(python3 "$M" q "$T/mig/r27.sqlite" "PRAGMA user_version")" = 26 ] || fail "migrate: user_version is 26"
+python3 "$M" same-schema "$T/mig/r27.sqlite" "$T/mig/e26.schema" || fail "migrate: 27-down.sql leaves version 26's schema, no more and no less"
+python3 "$M" same-rows "$T/mig/r27.sqlite" "$T/mig/d26.json" || fail "migrate: 27-down.sql leaves every version-26 table as it was"
+[ "$(python3 "$M" q "$T/mig/r27.sqlite" "SELECT count(*) FROM ctx_meta WHERE key = 'invariants'")" = 0 ] || fail "migrate: 27-down.sql takes the invariants switch away"
+[ "$(python3 "$M" q "$T/mig/r27.sqlite" "SELECT group_concat(project) FROM ctx_doc WHERE kind = 'rule' AND title = 'the migration keeps this invariant'")" = m ] || fail "migrate: the invariant stays a rule of its project alone"
+CTX_DB="$T/mig/r27.sqlite" "$CTX" rules import >/dev/null
+CTX_DB="$T/mig/r27.sqlite" "$CTX" invariants --project m | grep -q 'the migration keeps this invariant' || fail "migrate: up again, a rules import finds the invariant"
 # down one version: exactly the schema the up scripts make at 25, every version-25 table as it was
 cp "$T/mig/e21.sqlite" "$T/mig/e25.sqlite"
 for v in 22 23 24 25; do python3 "$M" run "$T/mig/e25.sqlite" schema/migrate/$v-up.sql; done
@@ -5514,10 +5722,12 @@ python3 "$M" run "$MS" schema/migrate/25-up.sql
 [ "$(python3 "$M" q "$MS" "PRAGMA user_version")" = 25 ] || fail "migrate: 25-up.sql leaves version 25"
 python3 "$M" run "$MS" schema/migrate/26-up.sql
 [ "$(python3 "$M" q "$MS" "PRAGMA user_version")" = 26 ] || fail "migrate: 26-up.sql leaves version 26"
+python3 "$M" run "$MS" schema/migrate/27-up.sql
+[ "$(python3 "$M" q "$MS" "PRAGMA user_version")" = 27 ] || fail "migrate: 27-up.sql leaves version 27"
 [ "$(python3 "$M" q "$MS" "SELECT (SELECT count(*) FROM ctx_usage) || ' ' || (SELECT count(*) FROM ctx_usage_read) || ' ' || (SELECT count(*) FROM pragma_table_info('ctx_usage') WHERE name IN ('folder', 'purpose'))")" = "0 0 2" ] || fail "migrate: 23-up.sql rebuilds ctx_usage and reads again"
 # up by ctx itself, which must come to the same schema
 "$CTX" sql "SELECT 1" >/dev/null
-[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 26 ] || fail "migrate: ctx brings the archive up to 26"
+[ "$(python3 "$M" q "$CTX_DB" "PRAGMA user_version")" = 27 ] || fail "migrate: ctx brings the archive up to 27"
 python3 "$M" schema "$CTX_DB" "$T/mig/r25.schema"
 python3 "$M" same-schema "$MS" "$T/mig/r25.schema" || fail "migrate: the up scripts make the schema ctx makes"
 python3 "$M" same-rows "$CTX_DB" "$T/mig/d21.json" || fail "migrate: going up leaves every version-21 table as it was"
