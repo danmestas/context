@@ -569,15 +569,16 @@ CREATE TABLE IF NOT EXISTS ctx_limit(
 -- round of a subagent's or teammate's transcript that names a verdict, APPROVE, APPROVE_WITH_NITS
 -- or REQUEST_CHANGES. One row per review round. form is full when the report has a line
 -- `review: PROJECT CHECKIN round N VERDICT`, and verdict when it is counted by its verdict word
--- alone. round is the report's own, else the reviewer's nth report. blocking and nits count its
--- `finding:` lines, NULL when it has none and no review line. landed is 1 for a review made
+-- alone. round is the report's own, else the round its prompt names, else the reviewer's nth
+-- report. blocking and nits count its `finding:` lines, NULL when it has none and no review line,
+-- or when unparsed counts some it could not read. landed is 1 for a review made
 -- after the change landed. Cost is ctx_usage's, under the same session and parent.
 CREATE TABLE IF NOT EXISTS ctx_review(
   id       INTEGER PRIMARY KEY,
   harness  TEXT NOT NULL,
   session  TEXT NOT NULL,      -- the reviewer's, as ctx_usage names it
   parent   TEXT NOT NULL,      -- the session that started it
-  turn     INTEGER NOT NULL,   -- which prompt of the reviewer's transcript this answers, from 0
+  turn     INTEGER NOT NULL,   -- which round of the reviewer's transcript, from 0
   folder   TEXT NOT NULL,      -- the transcript folder, for ctx exclude
   project  TEXT NOT NULL,
   checkin  TEXT,
@@ -586,6 +587,7 @@ CREATE TABLE IF NOT EXISTS ctx_review(
   form     TEXT NOT NULL CHECK (form IN ('full', 'verdict')),
   blocking INTEGER,
   nits     INTEGER,
+  unparsed INTEGER NOT NULL DEFAULT 0, -- finding: lines that could not be read
   landed   INTEGER NOT NULL DEFAULT 0 CHECK (landed IN (0, 1)),
   at       TEXT NOT NULL,
   UNIQUE (harness, session, parent, turn)
@@ -618,11 +620,14 @@ CREATE TABLE IF NOT EXISTS ctx_review_escape(
 ) STRICT;
 
 -- How far each subagent transcript has been read for the ledger: the byte after the last whole
--- line, the round open there (-1 before the first prompt), and that round's final message so
--- far, as JSON.
+-- line, the round open there (-1 before the first prompt), and as JSON where that round's final
+-- messages so far are in the transcript, never their text, with the hash of the head read.
 CREATE TABLE IF NOT EXISTS ctx_review_read(
-  path   TEXT PRIMARY KEY,
-  offset INTEGER NOT NULL,
-  turn   INTEGER NOT NULL,
-  state  TEXT
+  path    TEXT PRIMARY KEY,
+  folder  TEXT NOT NULL,
+  parent  TEXT NOT NULL,
+  session TEXT NOT NULL,
+  offset  INTEGER NOT NULL,
+  turn    INTEGER NOT NULL,
+  state   TEXT
 ) STRICT, WITHOUT ROWID;

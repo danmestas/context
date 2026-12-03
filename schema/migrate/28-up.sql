@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS ctx_review(
   harness  TEXT NOT NULL,
   session  TEXT NOT NULL,      -- the reviewer's, as ctx_usage names it
   parent   TEXT NOT NULL,      -- the session that started it
-  turn     INTEGER NOT NULL,   -- which prompt of the reviewer's transcript this answers, from 0
+  turn     INTEGER NOT NULL,   -- which round of the reviewer's transcript, from 0
   folder   TEXT NOT NULL,      -- the transcript folder, for ctx exclude
   project  TEXT NOT NULL,
   checkin  TEXT,
@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS ctx_review(
   form     TEXT NOT NULL CHECK (form IN ('full', 'verdict')),
   blocking INTEGER,
   nits     INTEGER,
+  unparsed INTEGER NOT NULL DEFAULT 0, -- finding: lines that could not be read
   landed   INTEGER NOT NULL DEFAULT 0 CHECK (landed IN (0, 1)),
   at       TEXT NOT NULL,
   UNIQUE (harness, session, parent, turn)
@@ -46,10 +47,13 @@ CREATE TABLE IF NOT EXISTS ctx_review_escape(
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS ctx_review_read(
-  path   TEXT PRIMARY KEY,
-  offset INTEGER NOT NULL,
-  turn   INTEGER NOT NULL,
-  state  TEXT
+  path    TEXT PRIMARY KEY,
+  folder  TEXT NOT NULL,
+  parent  TEXT NOT NULL,
+  session TEXT NOT NULL,
+  offset  INTEGER NOT NULL,
+  turn    INTEGER NOT NULL,
+  state   TEXT
 ) STRICT, WITHOUT ROWID;
 
 PRAGMA user_version = 28;

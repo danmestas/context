@@ -1721,12 +1721,29 @@ ctx records what reviewers return, so you can see how often a first review appro
 rounds a change takes, project by project. The hourly scan reads each Claude Code subagent's
 transcript (`SESSION/subagents/agent-*.jsonl`, the files `ctx usage` reads, including teammates)
 from where it last stopped. A transcript is a series of rounds: a prompt and what follows it up to
-the next. A round whose final message names a verdict, `APPROVE`, `APPROVE_WITH_NITS` or
-`REQUEST_CHANGES` (in capitals, with spaces for the underscores too), is a report, and goes in the
-ledger. A teammate's final message may be the one it sent with `SendMessage`. A round still open
-is read again as it grows, so its latest final message counts. Folders under a temporary
-directory are scratch runs and are left out, as are excluded folders and forgotten sessions
-(`ctx exclude` and `ctx forget` take their reports away too). No model is asked anything.
+the next. A later prompt that only asks for the rest of a report, how the work stands, or a
+question about it (one ending in `?`) starts no round unless it also brings changes to look at
+(it says fixed, addressed, pushed, again, re-review and the like); it continues the round before,
+which keeps the report it has, or takes the first one given. A round whose final message names a
+verdict, `APPROVE`, `APPROVE_WITH_NITS` or `REQUEST_CHANGES`, is a report, and goes in the ledger.
+The final message is the last one that names a verdict, else the last; a teammate's may be the
+one it sent with `SendMessage`. A round still open is read again as it grows, from where its final
+message is in the transcript: no text of it is kept. A transcript whose first bytes changed was
+rewritten, and is read again from the start. Folders under a temporary directory are scratch runs
+and are left out, as are excluded folders and forgotten sessions (`ctx exclude` and `ctx forget`
+take their reports, and the places kept in their transcripts, away too). What a report gives is
+redacted before it is stored, as everything ctx archives is. No model is asked anything.
+
+A report's verdict is, in order: its `review:` line's; else that of a line labelled `Verdict:`
+(also `My verdict on X is`, or `Verdicts:` for several); else that of a line that starts with
+one; else a verdict word standing on its own. Case does not matter on a Verdict line or at a
+line's start (`Approve.`, `verdict: request changes`), and an underscore, hyphen or space joins
+the words; elsewhere only capitals or joined forms count, so an everyday "approve" is not a
+verdict. A verdict word negated or conditional (`I would not APPROVE`, `APPROVE once the test is
+in`), one of a list of choices (`APPROVE, APPROVE_WITH_NITS or REQUEST_CHANGES`), talked about
+(`the REQUEST_CHANGES findings`, `the reviewer returned REQUEST_CHANGES`), quoted, or in code or a
+quoted block does not count. When a level names more than one, as a report on several check-ins
+does, the gravest counts: a report that asks for changes on any of them asks for changes.
 
 A reviewer can add these lines to its report, and ctx reads them:
 
@@ -1739,8 +1756,11 @@ finding: nit docs/howto.md:905 doc-out-of-step | a subagent's watch goes to its 
 `review:` names the project, the check-in reviewed, the round and the verdict. Each `finding:`
 line is `blocking` or `nit`, the path with its line (the line may be left out), a class name of
 one word, and after a `|` what is wrong. Markup around a line (a list dash, backticks, bold) is
-ignored. A report without a `review:` line is counted by its first verdict word alone, its project
-is the reviewer's working directory's, and its round is that reviewer's nth report.
+ignored, and the path may hold spaces. A `finding:` line that cannot be read is counted, and its
+report then shows no count of blocking findings or nits rather than none; `ctx review` says how
+many there are. A report without a `review:` line is counted by its verdict alone, its project is
+the reviewer's working directory's, and its round is the largest `round N` its prompt names (at
+least 2 for a re-review), else that reviewer's nth report.
 
 ```sh
 ctx review                   # per project, from the ledger and ctx usage
@@ -1758,8 +1778,9 @@ Reviews on record: 7 reports in 2 projects; 2 read in full (29%), 5 by their ver
 
 `first` counts first reviews, round 1. `yield` is the share of them that approved with nothing
 open: `APPROVE`, and no finding lines. `rounds` is the mean of the last round per change: per
-check-in when the report names one, else per reviewer, which undercounts a change re-reviewed by a
-fresh reviewer. `blocking` and `nits` add up finding lines. `full` is the share of reports with a
+check-in when the report names one, else per reviewer. A fresh reviewer whose prompt names no
+round counts as a first review, so where re-reviews go to new reviewers without saying so, `first`
+and `yield` count them as first reviews and `rounds` undercounts. `blocking` and `nits` add up finding lines. `full` is the share of reports with a
 `review:` line; with few of them, the other figures rest on verdict words. `dollars` is the
 reviewers' own spend from `ctx usage` (see [Track spend per session](#track-spend-per-session)),
 joined by session and never stored twice. `ctx doctor` adds a `review` line once the ledger holds

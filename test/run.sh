@@ -5657,7 +5657,7 @@ python3 "$M" run "$T/mig/r28.sqlite" /dev/stdin <<'EOF'
 INSERT INTO ctx_review(id, harness, session, parent, turn, folder, project, checkin, round, verdict, form, blocking, nits, at) VALUES (1, 'claude', 'agent-m', 'm-1', 0, '-w-m', 'm', 'abc', 1, 'REQUEST_CHANGES', 'full', 1, 0, '2026-11-20T10:00:00Z');
 INSERT INTO ctx_review_finding(review, n, label, path, line, class, text) VALUES (1, 0, 'blocking', 'a.c', 1, 'race', 'two writers');
 INSERT INTO ctx_review_escape(project, checkin, reviewed, at) VALUES ('m', 'abc', 1, '2026-11-21T10:00:00Z');
-INSERT INTO ctx_review_read(path, offset, turn) VALUES ('/x/agent-m.jsonl', 10, 0);
+INSERT INTO ctx_review_read(path, folder, parent, session, offset, turn) VALUES ('/x/agent-m.jsonl', '-w-m', 'm-1', 'agent-m', 10, 0);
 EOF
 CTX_DB="$T/mig/r28.sqlite" "$CTX" review --off >/dev/null
 CTX_DB="$T/mig/r28.sqlite" "$CTX" migrate down 27 --yes | grep -q 'at version 27' || fail "migrate down 27 --yes"
@@ -5857,6 +5857,7 @@ CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" sql "UPDATE ctx_review
 # ctx exclude takes the reports read from an excluded folder away, as it does their spend
 "$CTX" exclude /w/other >/dev/null
 [ "$(rsql "SELECT count(*) FROM ctx_review WHERE project = 'other'") $(rsql "SELECT count(*) FROM ctx_review_finding WHERE class = 'naming'")" = "0 0" ] || fail "review: an excluded folder's reports go"
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE folder = '-w-other'")" = 0 ] || fail "review: and the places kept in its transcripts"
 CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
 [ "$(rsql "SELECT count(*) FROM ctx_review WHERE project = 'other'")" = 0 ] || fail "review: and are not read again"
 "$CTX" exclude --remove /w/other >/dev/null
@@ -5879,8 +5880,118 @@ CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
 # a forgotten session takes its subagents' reports with it
 "$CTX" forget rv-1 >/dev/null
 [ "$(rsql "SELECT count(*) FROM ctx_review WHERE parent = 'rv-1'") $(rsql "SELECT count(*) FROM ctx_review_finding")" = "0 1" ] || fail "review: a forgotten session's reports go, and only those: $(rsql "SELECT count(*) FROM ctx_review_finding")"
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE parent = 'rv-1'")" = 0 ] || fail "review: and the places kept in its subagents' transcripts"
 CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
 [ "$(rsql "SELECT count(*) FROM ctx_review WHERE parent = 'rv-1'")" = 0 ] || fail "review: and are not read again"
+
+# How a report's verdict is read: its review: line; else a Verdict line; else a line that starts
+# with one; else a verdict word standing on its own. A verdict named in negation, as a condition, in
+# quotes or code, or as the object of a sentence does not count; nor do everyday words in lower case.
+# More than one at the same level gives the gravest.
+mkdir -p "$RV/-w-rv/rv-5/subagents"
+printf '{"type":"user","uuid":"p5","timestamp":"2026-11-20T09:00:00Z","sessionId":"rv-5","cwd":"/w/rv","message":{"role":"user","content":"verdict cases"}}\n' > "$RV/-w-rv/rv-5.jsonl"
+python3 - "$T/rv/cases.json" <<'PYEOF'
+import json, sys
+cases = [
+  "I would not APPROVE this as it stands. REQUEST_CHANGES: the lock is taken twice.",
+  'The brief says "APPROVE only when every test passes". One test fails, so REQUEST_CHANGES.',
+  'The handler sets `event: "APPROVE"` on the wrong branch.\n\nREQUEST_CHANGES',
+  "```\nverdict = APPROVE\n```\nThe constant above is wrong, so I REQUEST_CHANGES.",
+  "First pass: APPROVE_WITH_NITS.\nAfter running the tests: REQUEST_CHANGES.",
+  "verdict: approve with nits\n\nthe naming nit is all.",
+  "Verdict: Request Changes",
+  "REQUEST-CHANGES: the migration has no down script.",
+  "**Verdict: APPROVE**\n\nNothing here calls for REQUEST_CHANGES.",
+  "Before I can APPROVE, the test must fail first. REQUEST_CHANGES.",
+  "DONE. Tests pass; ready for the reviewer to approve.",
+  "Addressed the REQUEST_CHANGES findings from round 1; make check passes.",
+  "The reviewer returned REQUEST_CHANGES; I fixed both and pushed.",
+  "REQUEST_CHANGES.\n\nI would APPROVE once the test is in.",
+  "Possible answers are APPROVE, APPROVE_WITH_NITS or REQUEST_CHANGES; mine follows.\n\n## APPROVE_WITH_NITS",
+  "I approve of the approach, but where are the tests?",
+  "My verdict on the lock change is **REQUEST_CHANGES**, with one blocking finding.",
+  "Verdicts: #12 APPROVE, #13 REQUEST_CHANGES.",
+  "Approve.\n\nA clean change.",
+  "Verdict: `APPROVE_WITH_NITS`",
+  "Verdict: not ready.\n\nREQUEST_CHANGES would be too strong; APPROVE_WITH_NITS.",
+  "> Reply with APPROVE or REQUEST_CHANGES.\n\nAPPROVE",
+  # reports read from real transcripts whose first and last verdict words differ, reworded
+  "**1. parse.go:735 - REQUEST_CHANGES (over-rejection).**\n\n### Verdict: REQUEST_CHANGES\n\nIf the empty case is out of scope this downgrades to APPROVE_WITH_NITS.",
+  "**Verdict: APPROVE_WITH_NITS, leaning REQUEST_CHANGES on item 1.**",
+  "**Verdict: not safe to push.**\n1. **a.c - APPROVE.**\n2. **b.c - REQUEST_CHANGES.**\n3. **c.c - APPROVE_WITH_NITS.**",
+  "Process note: from now on I deploy only the exact tip that has an APPROVE with no open findings.",
+  "**#48: REQUEST_CHANGES, one must-fix.**\n\n**#49: APPROVE_WITH_NITS.**",
+  "Draft 3 of abc gets APPROVE and draft 3 of def gets REQUEST_CHANGES.",
+  "Verdict: REQUEST_CHANGES for one line; otherwise APPROVE_WITH_NITS.",
+]
+json.dump([["Review case %d" % k, [["text", c]]] for k, c in enumerate(cases)], open(sys.argv[1], "w"))
+PYEOF
+mk "$RV/-w-rv/rv-5/subagents/agent-v1.jsonl" v1 /w/rv "$(cat "$T/rv/cases.json")"
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+RVR=REQUEST_CHANGES RVN=APPROVE_WITH_NITS RVA=APPROVE
+[ "$(rsql "SELECT group_concat(turn || ':' || verdict, ' ') FROM (SELECT * FROM ctx_review WHERE session = 'agent-v1' ORDER BY turn)")" = \
+  "0:$RVR 1:$RVR 2:$RVR 3:$RVR 4:$RVR 5:$RVN 6:$RVR 7:$RVR 8:$RVA 9:$RVR 13:$RVR 14:$RVN 16:$RVR 17:$RVR 18:$RVA 19:$RVN 20:$RVN 21:$RVA 22:$RVR 23:$RVN 24:$RVR 26:$RVR 27:$RVR 28:$RVR" ] || \
+  fail "review: the verdict cases: $(rsql "SELECT group_concat(turn || ':' || verdict, ' ') FROM (SELECT * FROM ctx_review WHERE session = 'agent-v1' ORDER BY turn)")"
+# Nothing a report holds is stored with its secrets, and the place kept in a transcript holds no
+# text of it.
+GHP=ghp_$(printf 'A1b2C3d4%.0s' 1 2 3 4 5)
+mk "$RV/-w-rv/rv-5/subagents/agent-s1.jsonl" s1 /w/rv '[["Review the token change", [["text", "REQUEST_CHANGES\nreview: rv abc123 round 1 REQUEST_CHANGES\nfinding: blocking src/k.c:4 secret-logged | '"$GHP"' is written to the log"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review_finding WHERE class = 'secret-logged' AND text = '[REDACTED] is written to the log'")" = 1 ] || fail "review: a finding is stored redacted: $(rsql "SELECT text FROM ctx_review_finding")"
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE path LIKE '%agent-s1%'")" = 1 ] || fail "review: the open round's place is kept"
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE state LIKE '%ghp_%' OR state LIKE '%REQUEST%' OR state LIKE '%finding%'")" = 0 ] || fail "review: the place holds no report text: $(rsql "SELECT state FROM ctx_review_read")"
+[ "$(rsql "SELECT count(*) FROM ctx_review_finding WHERE text LIKE '%ghp_%'") $(rsql "SELECT count(*) FROM ctx_review WHERE checkin LIKE '%ghp_%'")" = "0 0" ] || fail "review: no secret stored"
+# the open round, read again from its place when the transcript grows, keeps its report
+mk "$RV/-w-rv/rv-5/subagents/agent-s1.jsonl" s1 /w/rv '[["Thanks. What did you mean by the log?", [["text", "That the token reaches the log; REQUEST_CHANGES stands."]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(turn || ':' || round || ':' || verdict || ':' || blocking, ' ') FROM ctx_review WHERE session = 'agent-s1'")" = "0:1:$RVR:1" ] || fail "review: a question after a report starts no round: $(rsql "SELECT * FROM ctx_review WHERE session = 'agent-s1'")"
+# a nudge for a report not yet given continues the round
+mk "$RV/-w-rv/rv-5/subagents/agent-s6.jsonl" s6 /w/rv '[["Review the cache change", [["text", "Reading the diff now."]]], ["Status check: please send what you have.", [["text", "REQUEST_CHANGES: the cache is never cleared."]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(turn || ':' || round || ':' || verdict, ' ') FROM ctx_review WHERE session = 'agent-s6'")" = "0:1:$RVR" ] || fail "review: a nudge starts no round: $(rsql "SELECT * FROM ctx_review WHERE session = 'agent-s6'")"
+# a fresh reviewer whose prompt names its round is not a first review
+mk "$RV/-w-rv/rv-5/subagents/agent-s2.jsonl" s2 /w/rv '[["Round 3 review of abc123: the two fixes are in.", [["text", "APPROVE."]]]]'
+mk "$RV/-w-rv/rv-5/subagents/agent-s3.jsonl" s3 /w/rv '[["Re-review abc123 after the fix.", [["text", "APPROVE."]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(session || ':' || round, ' ') FROM (SELECT * FROM ctx_review WHERE session IN ('agent-s2', 'agent-s3') ORDER BY session)")" = "agent-s2:3 agent-s3:2" ] || fail "review: the round a prompt names: $(rsql "SELECT session, round FROM ctx_review WHERE session IN ('agent-s2', 'agent-s3')")"
+# a finding whose path has a space is read; one that cannot be read is counted, and its report
+# shows no count of findings rather than none
+mk "$RV/-w-rv/rv-5/subagents/agent-s4.jsonl" s4 /w/rv '[["Review the docs", [["text", "REQUEST_CHANGES\nfinding: blocking docs/my notes.md:12 stale | the example is old\nfinding: nit docs/a.md:3 typo | tpyo"]]],
+  ["Review again", [["text", "REQUEST_CHANGES\nfinding: blocking the example is still old"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(label || '|' || path || '|' || line || '|' || class, '/') FROM (SELECT f.* FROM ctx_review_finding f JOIN ctx_review r ON r.id = f.review WHERE r.session = 'agent-s4' ORDER BY r.turn, f.n)")" = \
+  "blocking|docs/my notes.md|12|stale/nit|docs/a.md|3|typo" ] || fail "review: a path with a space: $(rsql "SELECT * FROM ctx_review_finding")"
+[ "$(rsql "SELECT group_concat(turn || ':' || coalesce(blocking, '-') || ':' || coalesce(nits, '-') || ':' || unparsed, ' ') FROM (SELECT * FROM ctx_review WHERE session = 'agent-s4' ORDER BY turn)")" = "0:1:1:0 1:-:-:1" ] || \
+  fail "review: an unread finding line: $(rsql "SELECT * FROM ctx_review WHERE session = 'agent-s4'")"
+"$CTX" review | grep -q '^1 finding line could not be read, in 1 report' || fail "review: says what it could not read: $("$CTX" review)"
+# a transcript rewritten in place, at the same size or larger, is read again from the start
+mk "$RV/-w-rv/rv-5/subagents/agent-s5.jsonl" s5 /w/rv '[["Review one", [["text", "REQUEST_CHANGES"]]], ["Review it again", [["text", "APPROVE_WITH_NITS"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+python3 - "$RV/-w-rv/rv-5/subagents/agent-s5.jsonl" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+open(p, "w").write(s.replace('"REQUEST_CHANGES"', '"APPROVE.       "'))
+PYEOF
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(turn || ':' || verdict, ' ') FROM (SELECT * FROM ctx_review WHERE session = 'agent-s5' ORDER BY turn)")" = "0:$RVA 1:$RVN" ] || fail "review: rewritten at the same size: $(rsql "SELECT turn, verdict FROM ctx_review WHERE session = 'agent-s5'")"
+python3 - "$RV/-w-rv/rv-5/subagents/agent-s5.jsonl" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+open(p, "w").write(s.replace('"APPROVE.       "', '"REQUEST_CHANGES"').replace("10:00:00Z", "11:00:00Z", 1))
+PYEOF
+mk "$RV/-w-rv/rv-5/subagents/agent-s5.jsonl" s5 /w/rv '[["Review the last fix", [["text", "APPROVE"]]]]'
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT group_concat(turn || ':' || verdict, ' ') FROM (SELECT * FROM ctx_review WHERE session = 'agent-s5' ORDER BY turn)")" = "0:$RVR 1:$RVN 2:$RVA" ] || fail "review: rewritten larger: $(rsql "SELECT turn, verdict FROM ctx_review WHERE session = 'agent-s5'")"
+# forget and exclude take the places kept in the transcripts too
+"$CTX" exclude /w/rv >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE folder = '-w-rv'") $(rsql "SELECT count(*) FROM ctx_review WHERE folder = '-w-rv'")" = "0 0" ] || fail "review: exclude takes the places kept: $(rsql "SELECT path FROM ctx_review_read")"
+"$CTX" exclude --remove /w/rv >/dev/null
+CLAUDE_CONFIG_DIR="$T/rv/cfg" CODEX_HOME="$T/none" "$CTX" scan >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE parent = 'rv-5'")" -gt 0 ] || fail "review: read again once included"
+"$CTX" forget rv-5 >/dev/null
+[ "$(rsql "SELECT count(*) FROM ctx_review_read WHERE parent = 'rv-5' OR path LIKE '%/rv-5/%'") $(rsql "SELECT count(*) FROM ctx_review WHERE parent = 'rv-5'")" = "0 0" ] || fail "review: forget takes the places kept: $(rsql "SELECT path FROM ctx_review_read")"
 
 # Antigravity hooks: camelCase input (hookEventName, conversationId, toolCall, cwd/workspacePaths)
 # and Antigravity JSON output (injectSteps for SessionStart/PostInvocation, decision/reason for PreToolUse,
