@@ -4212,6 +4212,9 @@ if watch sess-w "$(printf %.3s "$W1")" 2>/dev/null; then fail "a three-character
 watch sess-w "$W1" | grep -q "^watching $W1 for session sess-w: " || fail "ticket watch says what it does: $(watch sess-w "$W1")"
 [ "$(nwatch "$W1" sess-w)" = 1 ] || fail "the command records the watch for its session"
 CTX_SESSION=sess-v "$CTX" ticket watch "$W1" >/dev/null || fail "CTX_SESSION names the session too"
+WX=$("$CTX" ticket new "A nested harness job" --project dp)
+CLAUDE_CODE_SESSION_ID=sess-parent CTX_SESSION=sess-child "$CTX" ticket watch "$WX" | grep -q 'for session sess-child:' || fail "an explicit CTX_SESSION beats an inherited Claude Code session id"
+[ "$(nwatch "$WX" sess-child)$(nwatch "$WX" sess-parent)" = 10 ] || fail "and the watch is filed for it: $("$CTX" sql "SELECT * FROM ctx_ticket_watch WHERE ticket GLOB '$WX*'")"
 watch sess-v "$W1" >/dev/null
 [ "$("$CTX" sql "SELECT group_concat(session, ' ') FROM (SELECT session FROM ctx_ticket_watch WHERE ticket GLOB '$W1*' ORDER BY session)")" = "sess-v sess-w" ] || fail "each watching session is recorded once: $("$CTX" sql "SELECT * FROM ctx_ticket_watch")"
 # The command waits out another process's write lock rather than losing the watch.
@@ -4262,6 +4265,39 @@ EOF
 prod "$DT6" "$(printf 'prod \376 bytes \177')" >/dev/null
 post sess-g 'ls' > "$T/pb.txt"
 python3 -c 'import json, sys; t = json.loads(open(sys.argv[1], "rb").read().decode("utf-8"))["hookSpecificOutput"]["additionalContext"]; assert "�" in t and "\x7f" not in t, repr(t)' "$T/pb.txt" || fail "a prod with bad bytes is strict JSON: $(cat "$T/pb.txt")"
+# A prod still goes out from an archive without the watch table (a hook run against an older
+# archive): the wakes it cannot read are skipped, not the prods.
+prod "$DT6" "from the older archive" >/dev/null
+"$CTX" sql "PRAGMA wal_checkpoint(TRUNCATE)" >/dev/null
+cp "$CTX_DB" "$T/nowatch.sqlite"
+python3 -c 'import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.executescript("DROP TABLE ctx_ticket_watch"); c.close()' "$T/nowatch.sqlite"
+hj PostToolUse sess-g "$DPD" Bash command ls | (cd "$T/dpaper" && CTX_DB="$T/nowatch.sqlite" "$CTX" hook post) | grep -q 'from the older archive' || fail "a prod is delivered on an archive without ctx_ticket_watch"
+post sess-g 'ls' >/dev/null
+# The archive is not held while the hook reads: the transcript (here a pipe that blocks until
+# written) is read before the delivery transaction starts.
+prod "$DT6" "after the transcript" >/dev/null
+mkfifo "$T/tr.fifo"
+python3 -c 'import json, sys; print(json.dumps({"hook_event_name": "PostToolUse", "session_id": "sess-g", "cwd": sys.argv[1], "transcript_path": sys.argv[2], "tool_name": "Bash", "tool_input": {"command": "ls"}}))' "$DPD" "$T/tr.fifo" \
+  | (cd "$T/dpaper" && "$CTX" hook post) > "$T/fifo.out" &
+HPID=$!
+sleep 1
+FREE=$(python3 -c 'import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], isolation_level=None, timeout=0)
+try:
+    c.execute("BEGIN IMMEDIATE"); c.execute("ROLLBACK"); print("free")
+except sqlite3.OperationalError:
+    print("held")' "$CTX_DB" 2>&1 || true)
+: > "$T/tr.fifo"
+wait "$HPID"
+[ "$FREE" = free ] || fail "hook post holds no write lock while it reads: $FREE"
+grep -q 'after the transcript' "$T/fifo.out" || fail "and still delivers: $(cat "$T/fifo.out")"
+# A worker subagent closing a ticket its parent watches runs with the parent's session id; the
+# parent is still told, at its own next tool call.
+WS=$("$CTX" ticket new "A subagent's job" --project dp)
+watch sess-pa "$WS" >/dev/null
+CLAUDE_CODE_SESSION_ID=sess-pa "$CTX" ticket done "$WS" --result "the subagent finished" >/dev/null
+printf '{"hook_event_name":"PostToolUse","session_id":"sess-pa","agent_id":"ag-2","cwd":"%s","tool_name":"Bash","tool_input":{"command":"ctx ticket done %s --result x"}}' "$DPD" "$WS" | (cd "$T/dpaper" && "$CTX" hook post) >/dev/null
+post sess-pa 'ls' | grep -q 'the subagent finished' || fail "the parent hears its subagent closed the ticket"
 # A session that closes a ticket it watches is not told what it just did.
 W3=$("$CTX" ticket new "A self-closed job" --project dp)
 watch sess-s "$W3" >/dev/null
@@ -4290,7 +4326,7 @@ post sess-o 'ls' | grep -q 'delegated work done' || fail "what waited is deliver
 # The figures: ctx doctor says how many watched tickets closed, how many reached their watchers,
 # and how long after closing.
 "$CTX" doctor > "$T/wdoc.out" || true
-grep -Eq '^ok +wake +4 watched tickets closed in the last 30 days; 6 of 6 watching sessions told, a median of [0-9]+ s after closing$' "$T/wdoc.out" || fail "doctor reports the figures: $(cat "$T/wdoc.out")"
+grep -Eq '^ok +wake +5 watched tickets closed in the last 30 days; 7 of 7 watching sessions told, a median of [0-9]+ s after closing$' "$T/wdoc.out" || fail "doctor reports the figures: $(cat "$T/wdoc.out")"
 "$CTX" ticket watch --off >/dev/null
 "$CTX" doctor | grep -Eq '^ok +wake +off \(ctx ticket watch --on\); ' || fail "doctor says when watching is off: $("$CTX" doctor)"
 "$CTX" ticket watch --on >/dev/null

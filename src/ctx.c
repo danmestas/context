@@ -5424,11 +5424,12 @@ static int ticket_prod(int argc, char **argv) {
   return 0;
 }
 
-/* The session a ticket command runs in: Claude Code names it to its Bash calls, the same id its
- * hooks get (a subagent's calls carry its parent's); other harnesses can set CTX_SESSION. */
+/* The session a ticket command runs in: CTX_SESSION when set, since a harness started from a Claude
+ * Code Bash call inherits that session's id but sets its own here; otherwise the id Claude Code
+ * gives its Bash calls, the same one its hooks get (a subagent's calls carry its parent's). */
 static const char *watch_session(void) {
-  const char *s = getenv("CLAUDE_CODE_SESSION_ID");
-  if (!s || !*s) s = getenv("CTX_SESSION");
+  const char *s = getenv("CTX_SESSION");
+  if (!s || !*s) s = getenv("CLAUDE_CODE_SESSION_ID");
   return s && *s ? s : NULL;
 }
 
@@ -12153,28 +12154,6 @@ static int hook_post(int post) {
     sqlite3_busy_timeout(db, 200);
   }
   free(cmd);
-  /* Prods, and watched tickets that closed (never to a subagent, which carries its parent's session
-   * id), come before the file is looked at: they matter even when nothing else applies. Each is
-   * marked delivered inside one transaction that commits only once the note is written, so a note
-   * that never reached the session goes out on its next run. The transaction never waits for
-   * another process's lock: when the archive is busy, they wait for the next run. */
-  int taking = 0;
-  if (post && can_inject && *session && (ticket_prods_waiting(db, session) || (!subagent && ticket_wakes_waiting(db, session)))) {
-    sqlite3_busy_timeout(db, 0);
-    taking = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
-    sqlite3_busy_timeout(db, 200);
-  }
-  if (taking) {
-    buf told_now = {0};
-    if (!ticket_prods_take(db, session, &told_now) || (!subagent && !ticket_wakes_take(db, session, &told_now)) || !told_now.n) {
-      sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
-      taking = 0;
-    } else {
-      buf_add(&note, told_now.p, told_now.n);
-      any = 1;
-    }
-    free(told_now.p);
-  }
   char *told = NULL; /* past the point where handing off has cost less: said once a session, and never to a subagent */
   if (post && can_inject && !subagent) {
     size_t before = note.n;
@@ -12236,6 +12215,47 @@ static int hook_post(int post) {
       }
     }
     free(text.p);
+  }
+  /* Prods, and watched tickets that closed (never to a subagent, which carries its parent's session
+   * id), lead the note. The slow reads above come first; only then is the transaction taken in which
+   * each is marked delivered, and it commits only once the note is written, so a note that never
+   * reached the session goes out on its next run. It never waits for another process's lock: when
+   * the archive is busy, they wait for the next run. Prods and wakes are taken apart, so an archive
+   * without one table still delivers the other. */
+  int taking = 0;
+  if (post && can_inject && *session) {
+    int prods = ticket_prods_waiting(db, session), wakes = !subagent && ticket_wakes_waiting(db, session);
+    if (prods || wakes) {
+      sqlite3_busy_timeout(db, 0);
+      taking = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
+      sqlite3_busy_timeout(db, 200);
+    }
+    if (taking) {
+      buf lead = {0};
+      for (int k = 0; k < 2; k++) {
+        if (!(k ? wakes : prods)) continue;
+        size_t before = lead.n;
+        sqlite3_exec(db, "SAVEPOINT take", NULL, NULL, NULL);
+        if (k ? ticket_wakes_take(db, session, &lead) : ticket_prods_take(db, session, &lead)) {
+          sqlite3_exec(db, "RELEASE take", NULL, NULL, NULL);
+        } else {
+          sqlite3_exec(db, "ROLLBACK TO take; RELEASE take", NULL, NULL, NULL);
+          lead.n = before;
+        }
+      }
+      if (!lead.n) {
+        sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+        taking = 0;
+      } else {
+        if (note.n) {
+          buf_str(&lead, "\n\n");
+          buf_add(&lead, note.p, note.n);
+        }
+        free(note.p);
+        note = lead;
+        any = 1;
+      }
+    }
   }
   if (told) signal(SIGPIPE, SIG_IGN); /* a reader gone is a failed write, after which the mark is taken back */
   if (any) {

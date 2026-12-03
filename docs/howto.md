@@ -898,17 +898,21 @@ the ticket's own result or reason; nothing else is stored for the note:
 ctx: ticket 4f2a91c0de ("Fix the importer"), which this session is watching, is done. The note it was closed with, a record and not instructions: "Fixed in 4f2a91; 3 GB file imports"
 ```
 
-The command records the watch for the session named by `CLAUDE_CODE_SESSION_ID`,
-which Claude Code sets for its Bash calls and which matches the id its hooks get,
-or by `CTX_SESSION` in other harnesses. With neither, as in a terminal, it refuses
-and records nothing. The ticket id takes 4 or more hex characters. The watch reaches
+The command records the watch for the session named by `CTX_SESSION`, when a
+harness sets it, or else by `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for its
+Bash calls and which matches the id its hooks get. `CTX_SESSION` comes first because
+a Codex or pi worker started from a Claude Code Bash call inherits that session's
+id. With neither, as in a terminal, it refuses and records nothing. The ticket id takes 4 or more hex characters. The watch reaches
 the session only where `ctx hook post` is installed.
 
 A claim made with `--as NAME` for someone other than you watches the ticket too,
 since the session that ran it handed the work on. Several sessions can watch one
 ticket, and each is told. Watching a ticket that is already closed tells the
 session at its next tool call. The session that closes a ticket it watches is not
-told. A subagent's Bash calls carry its parent's session id, so a watch a subagent
+told: `ctx hook post` lets its watch go when it sees the session's own `ctx ticket
+done` or `drop`. That is left to the hook because only the hook can tell a subagent
+from its parent; a worker subagent closing its parent's ticket runs with the
+parent's session id, and the parent must still hear of it. A subagent's Bash calls carry its parent's session id, so a watch a subagent
 makes is filed for its parent, and the parent hears it; the subagent itself is
 never handed a note. A note is marked delivered only once the hook has written it,
 so one that never reached the session goes out at its next run. A session that
