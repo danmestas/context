@@ -1323,6 +1323,7 @@ static void usage_after_archive(sqlite3 *db, const char *path);
 
 static void usage_scan(sqlite3 *db, int say, long budget_ms);
 static void limits_repair(sqlite3 *db);
+static long window_hours(const char *arg, long per);
 static void doctor_waste(sqlite3 *db, time_t now);
 static void waste_note(sqlite3 *db);
 static void review_scan(sqlite3 *db, long budget_ms);
@@ -9225,14 +9226,36 @@ static void heredoc_blank(char *s) {
   }
 }
 
-/* Quoted text is an argument, not shell: a jq filter or a grep pattern may hold ; & | ( ) or .env
- * or env, and none of it reads a file. This hides those characters inside quotes, so the segment
- * and word splits that follow see the quoted text as part of one word. Text a shell or an
- * interpreter runs stays as it was: a double-quoted $( ) or backticks, and anything after sh,
- * bash, eval, xargs, ssh or an interpreter. */
+/* Whether the command a segment begins with is jq or yq: its first word, past assignments and
+ * the prefixes sudo, command, exec, time and nohup. */
+static int filter_segment(const char *seg, const char *end) {
+  static const char *const prefixes[] = {"sudo", "command", "exec", "time", "nohup", NULL};
+  for (const char *w = seg; w < end;) {
+    while (w < end && (*w == ' ' || *w == '\t')) w++;
+    const char *we = w, *b = w;
+    while (we < end && *we != ' ' && *we != '\t') {
+      if (*we == '/') b = we + 1;
+      we++;
+    }
+    if (we == w) break;
+    size_t n = (size_t)(we - b);
+    if (memchr(w, '=', (size_t)(we - w)) && (isalpha((unsigned char)*w) || *w == '_')) { w = we; continue; }
+    int skip = 0;
+    for (int p = 0; prefixes[p]; p++) skip |= strlen(prefixes[p]) == n && !strncmp(b, prefixes[p], n);
+    if (skip) { w = we; continue; }
+    return (n == 2 && (!strncmp(b, "jq", 2) || !strncmp(b, "yq", 2)));
+  }
+  return 0;
+}
+
+/* The filter of jq and yq is text, not shell: quoted, it may hold ; & | ( ) or .env or env, and
+ * none of it reads a file. In a jq or yq command this hides those characters inside quotes, so the
+ * segment and word splits that follow see the filter as one word, and an empty quote as a word of
+ * its own, so that no word after it takes its place. Nothing else is touched: a pattern or program
+ * given to grep, sed, awk or a shell is scanned as it is written, and so is a double-quoted $( ) or
+ * backticks. */
 static void mask_quoted(char *s) {
   static const char special[] = ";&|()\n \t'\"`";
-  static const char *const runs[] = {"sh", "bash", "zsh", "dash", "ksh", "eval", "xargs", "ssh", "su", "watch", "python", "python3", "node", "ruby", "perl", NULL};
   char *seg = s;
   for (char *c = s; *c; c++) {
     if (*c == '\\' && c[1]) { c++; continue; }
@@ -9246,69 +9269,53 @@ static void mask_quoted(char *s) {
     int live = 0;
     if (q == '"')
       for (char *t = c + 1; t < e && !live; t++) live = *t == '`' || (*t == '$' && t[1] == '(');
-    for (char *w = seg; w < c && !live;) { /* a word of this command before the quote */
-      while (w < c && (*w == ' ' || *w == '\t')) w++;
-      char *we = w;
-      while (we < c && *we != ' ' && *we != '\t') we++;
-      if (we > w) {
-        char word[32];
-        const char *b = w;
-        for (const char *x = w; x < we; x++) if (*x == '/') b = x + 1;
-        snprintf(word, sizeof word, "%.*s", (int)(we - b), b);
-        for (int r = 0; runs[r]; r++) live |= !strcmp(word, runs[r]);
-      }
-      w = we;
+    if (!live && filter_segment(seg, c)) {
+      if (e == c + 1) *c = 0x1f;
+      else
+        for (char *t = c + 1; t < e; t++) {
+          const char *at = *t ? strchr(special, *t) : NULL;
+          if (at) *t = (char)(0x14 + (at - special));
+        }
     }
-    if (!live)
-      for (char *t = c + 1; t < e; t++) {
-        const char *at = *t ? strchr(special, *t) : NULL;
-        if (at) *t = (char)(0x14 + (at - special));
-      }
     c = e;
   }
 }
 
-/* Marks the words of a command that are a pattern, filter or script, which are text and no file:
- * the first that is no option's, and what -e or --expression gives. */
+/* Marks the word of a jq or yq command that is its filter, which is text and no file: the first
+ * word that is no option's. Options are read as jq has them and anything else ends the reading with
+ * nothing marked, so that every word after an option this does not know is checked as a path:
+ * -f and --from-file give a file, and --rawfile, --slurpfile and --argfile take a name and a file. */
 static void text_words(char **words, int i, int nw, char *text) {
-  static const struct { const char *name; int n; } longs[] = {{"--arg", 2}, {"--argjson", 2}, {"--slurpfile", 1}, {"--rawfile", 1}, {"--indent", 1},
-                                                              {"--max-count", 1}, {"--context", 1}, {"--after-context", 1}, {"--before-context", 1},
-                                                              {"--include", 1}, {"--exclude", 1}, {"--exclude-dir", 1}, {"--glob", 1}, {"--type", 1}, {NULL, 0}};
+  static const char *const flags[] = {"--null-input", "--raw-input", "--slurp", "--raw-output", "--join-output", "--ascii-output", "--compact-output",
+                                      "--color-output", "--monochrome-output", "--sort-keys", "--exit-status", "--tab", "--seq", "--stream", "--unbuffered",
+                                      "--args", "--jsonargs", "--binary", NULL};
+  static const char *const two[] = {"--arg", "--argjson", "--slurpfile", "--rawfile", "--argfile", NULL};
   const char *verb = strrchr(words[i], '/') ? strrchr(words[i], '/') + 1 : words[i];
-  const char *takes, *gives; /* option letters that take the next word; that give the pattern or script themselves */
-  if (!strcmp(verb, "jq") || !strcmp(verb, "yq")) takes = "L", gives = "f";
-  else if (!strcmp(verb, "grep") || !strcmp(verb, "egrep") || !strcmp(verb, "fgrep") || !strcmp(verb, "rg") || !strcmp(verb, "ag"))
-    takes = "ABCmdDgtTj", gives = "ef";
-  else if (!strcmp(verb, "sed")) takes = "", gives = "ef";
-  else if (!strcmp(verb, "awk") || !strcmp(verb, "gawk") || !strcmp(verb, "mawk")) takes = "Fv", gives = "f";
-  else return;
-  int given = 0; /* an option gave it: no word of its own */
+  if (strcmp(verb, "jq") && strcmp(verb, "yq")) return;
   for (int k = i + 1; k < nw; k++) {
     const char *w = words[k];
     if (!strcmp(w, "--")) {
-      if (!given && k + 1 < nw) text[k + 1] = 1;
+      if (k + 1 < nw) text[k + 1] = 1;
       return;
     }
     if (w[0] != '-' || !w[1]) {
-      if (!given) text[k] = 1;
+      text[k] = 1;
       return;
     }
     if (w[1] == '-') {
-      if (!strncmp(w, "--regexp", 8) || !strncmp(w, "--expression", 12)) {
-        given = 1;
-        if (!strchr(w, '=') && k + 1 < nw) text[++k] = 1;
-      } else if (!strncmp(w, "--file", 6) || !strncmp(w, "--from-file", 11)) given = 1;
-      for (int l = 0; longs[l].name; l++)
-        if (!strcmp(w, longs[l].name)) { k += longs[l].n; break; }
+      int known = 0;
+      for (int f = 0; flags[f] && !known; f++) known = !strcmp(w, flags[f]);
+      for (int f = 0; two[f] && !known; f++)
+        if (!strcmp(w, two[f])) known = 1, k += 2;
+      if (!known && !strcmp(w, "--indent")) known = 1, k += 1;
+      if (!known) return;
       continue;
     }
     for (const char *f = w + 1; *f; f++) {
-      if (strchr(gives, *f)) {
-        given = 1;
-        if (*f == 'e' && !f[1] && k + 1 < nw) text[++k] = 1;
-        break;
-      }
-      if (strchr(takes, *f)) { if (!f[1]) k++; break; }
+      if (strchr("nRrjascCMSebhV", *f)) continue;
+      if (*f == 'L' && !f[1]) k++;
+      else return;
+      break;
     }
   }
 }
@@ -20381,54 +20388,84 @@ static void usage_brief(sqlite3 *db, buf *out) {
   free(line.p);
 }
 
-/* Which account a week belongs to. A weekly limit resets at the same hour of the week
- * every week, per account, so the reset a reading names (to the nearest hour: resets jitter by
- * seconds) says whose it is, where the config folder's login does not: a session started under
- * the login before a /login goes on reporting that account's week. The owner is the account that
- * holds at least 5 readings of that hour and three in four of them; two accounts that reset in the
- * same hour of the week have no owner, and the folder's login stands. */
-#define WEEK_HOUR "((resets_at + 1800) / 3600) % 168"
-#define WEEK_MISPLACED " WHERE window = 10080 AND source = 'statusline' AND account LIKE 'anthropic:%' AND resets_at IS NOT NULL AND " WEEK_HOUR " = ?1 AND account <> ?2"
-#define WEEK_READINGS " FROM ctx_limit WHERE window = 10080 AND source = 'statusline' AND account LIKE 'anthropic:%' AND resets_at IS NOT NULL AND " WEEK_HOUR " = ?1"
+/* Whose a week is. A reading is stored under the config folder's login, but the folder holds one
+ * login at a time and a session started under the one before a /login goes on reporting that
+ * account's week. A week's reset is the same for every reading of it, give or take a few seconds, and
+ * two accounts have different resets unless one reset served every account. So of the readings of a
+ * reset the scan moves all to the account that holds at least 5 of them and three in four. Where no
+ * account does, as when two accounts share a reset, the logins' labels stand. */
+#define WEEK_DRIFT 60
+#define WEEK_ACCOUNTS 8
+#define WEEK_MISPLACED " WHERE window = 10080 AND source = 'statusline' AND account LIKE 'anthropic:%' AND resets_at BETWEEN ?1 AND ?2 AND account <> ?3"
 
-static int week_owner(sqlite3 *db, long long hour, char *out, size_t cap) {
-  sqlite3_stmt *q = db_prepare(db, "SELECT account FROM (SELECT account, count(*) n" WEEK_READINGS " GROUP BY account)"
-                                   " WHERE n >= 5 AND n * 4 >= 3 * (SELECT count(*)" WEEK_READINGS ") ORDER BY n DESC LIMIT 1");
-  sqlite3_bind_int64(q, 1, hour);
-  int found = sqlite3_step(q) == SQLITE_ROW;
-  if (found) snprintf(out, cap, "%s", sqlite3_column_text(q, 0));
-  sqlite3_finalize(q);
-  return found;
+typedef struct {
+  long long lo, hi;
+  char account[WEEK_ACCOUNTS][200];
+  long n[WEEK_ACCOUNTS], total;
+  int k;
+} week_group;
+
+/* Puts the readings of one reset where they belong. One that would land on a reading the owner has
+ * at that second is dropped: the owner's stands. */
+static void week_settle(sqlite3 *db, const week_group *g) {
+  int best = -1;
+  for (int i = 0; i < g->k; i++)
+    if (best < 0 || g->n[i] > g->n[best]) best = i;
+  if (best < 0 || g->n[best] < 5 || g->n[best] * 4 < 3 * g->total) return;
+  static const char *const ops[] = {"UPDATE OR IGNORE ctx_limit SET account = ?3" WEEK_MISPLACED, "DELETE FROM ctx_limit" WEEK_MISPLACED};
+  for (int k = 0; k < 2; k++) {
+    sqlite3_stmt *q = db_prepare(db, ops[k]);
+    sqlite3_bind_int64(q, 1, g->lo);
+    sqlite3_bind_int64(q, 2, g->hi);
+    sqlite3_bind_text(q, 3, g->account[best], -1, SQLITE_STATIC);
+    sqlite3_step(q);
+    sqlite3_finalize(q);
+  }
 }
 
-/* Puts readings stored under another account than the one whose week they name where they belong.
- * One that would land on a reading the owner has at that second is dropped: the owner's stands. */
 static void limits_repair(sqlite3 *db) {
-  sqlite3_stmt *hours = db_prepare(db, "SELECT DISTINCT " WEEK_HOUR " FROM ctx_limit WHERE window = 10080 AND source = 'statusline'"
-                                       " AND account LIKE 'anthropic:%' AND resets_at IS NOT NULL");
-  long long h[168];
-  int n = 0;
-  while (n < 168 && sqlite3_step(hours) == SQLITE_ROW) h[n++] = sqlite3_column_int64(hours, 0);
-  sqlite3_finalize(hours);
-  for (int i = 0; i < n; i++) {
-    char owner[200];
-    if (!week_owner(db, h[i], owner, sizeof owner)) continue;
-    static const char *const ops[] = {"UPDATE OR IGNORE ctx_limit SET account = ?2" WEEK_MISPLACED, "DELETE FROM ctx_limit" WEEK_MISPLACED};
-    for (int k = 0; k < 2; k++) {
-      sqlite3_stmt *q = db_prepare(db, ops[k]);
-      sqlite3_bind_int64(q, 1, h[i]);
-      sqlite3_bind_text(q, 2, owner, -1, SQLITE_STATIC);
-      sqlite3_step(q);
-      sqlite3_finalize(q);
-    }
+  sqlite3_stmt *q = db_prepare(db, "SELECT resets_at, account, count(*) FROM ctx_limit WHERE window = 10080 AND source = 'statusline'"
+                                   " AND account LIKE 'anthropic:%' AND resets_at IS NOT NULL GROUP BY resets_at, account ORDER BY resets_at");
+  struct { long long at; char account[200]; long n; } *rows = NULL;
+  size_t n = 0;
+  while (sqlite3_step(q) == SQLITE_ROW) {
+    rows = realloc(rows, (n + 1) * sizeof *rows);
+    if (!rows) die("out of memory");
+    rows[n].at = sqlite3_column_int64(q, 0);
+    snprintf(rows[n].account, sizeof rows[n].account, "%s", sqlite3_column_text(q, 1));
+    rows[n].n = sqlite3_column_int64(q, 2);
+    n++;
   }
+  sqlite3_finalize(q);
+  week_group *g = calloc(1, sizeof *g);
+  if (!g) die("out of memory");
+  for (size_t i = 0; i < n; i++) {
+    if (g->total && rows[i].at - g->hi > WEEK_DRIFT) {
+      week_settle(db, g);
+      memset(g, 0, sizeof *g);
+    }
+    if (!g->total) g->lo = rows[i].at;
+    g->hi = rows[i].at;
+    g->total += rows[i].n;
+    int k = 0;
+    while (k < g->k && strcmp(g->account[k], rows[i].account)) k++;
+    if (k == g->k && k < WEEK_ACCOUNTS) {
+      snprintf(g->account[k], sizeof g->account[k], "%s", rows[i].account);
+      g->k++;
+    }
+    if (k < g->k) g->n[k] += rows[i].n;
+  }
+  if (g->total) week_settle(db, g);
+  free(g);
+  free(rows);
 }
 
 /* ctx usage limits-in: the Claude Code status line's JSON on stdin; its plan readings and the
  * context in use go to ctx_limit, tied to the account of the config folder the session's
  * transcript is in. It runs on every refresh of the status line, so it opens no schema, creates
  * nothing, prints nothing and always exits 0, whatever it is given. The account is read from the
- * large .claude.json at most every ten minutes, so a /login shows here within ten minutes. */
+ * large .claude.json when that file has changed and a minute has passed since the last read, and
+ * in any case every ten minutes, so a /login shows here within a minute. */
 static int usage_limits_in(void) {
   buf in = {0};
   char chunk[4096];
@@ -20515,7 +20552,7 @@ static int usage_limits_in(void) {
   claude_json_path(config, jpath, sizeof jpath);
   if (!stat(jpath, &js)) mtime = mtime_ns(&js);
   int have = sscanf(cached, "%lld\t%199[^\t]\t%lld", &read_at, a.account, &seen_mtime) == 3, known = 1;
-  if (!(have && now - read_at >= 0 && now - read_at < 600 && seen_mtime == mtime)) { /* a login file written since is read again */
+  if (!(have && now - read_at >= 0 && now - read_at < 600 && (seen_mtime == mtime || now - read_at < 60))) { /* a login file written since is read again, once a minute at most */
     char was[200];
     snprintf(was, sizeof was, "%s", have ? a.account : "");
     if (!claude_account(db, config, &a)) { /* unreadable now: the login cached before still holds, or none is known */
@@ -20543,9 +20580,7 @@ static int usage_limits_in(void) {
     static const int windows[3] = {300, 10080, 0};
     for (int w = 0; w < 3; w++) {
       if (!have_used[w]) continue;
-      char owner[200];
-      int owned = w == 1 && resets[w] >= 0 && week_owner(db, ((resets[w] + 1800) / 3600) % 168, owner, sizeof owner);
-      sqlite3_bind_text(ins, 1, owned ? owner : a.account, -1, SQLITE_STATIC);
+      sqlite3_bind_text(ins, 1, a.account, -1, SQLITE_STATIC);
       sqlite3_bind_int(ins, 2, windows[w]);
       sqlite3_bind_text(ins, 3, at, -1, SQLITE_STATIC);
       sqlite3_bind_double(ins, 4, used[w]);
@@ -20599,8 +20634,8 @@ static int usage_report(int argc, char **argv) {
   long hours = 24;
   const char *by = "session";
   for (int i = 0; i < argc; i++) {
-    if (!strcmp(argv[i], "--hours") && i + 1 < argc && atol(argv[i + 1]) > 0) hours = atol(argv[++i]);
-    else if (!strcmp(argv[i], "--days") && i + 1 < argc && atol(argv[i + 1]) > 0) hours = atol(argv[++i]) * 24;
+    if (!strcmp(argv[i], "--hours") && i + 1 < argc) hours = window_hours(argv[++i], 1);
+    else if (!strcmp(argv[i], "--days") && i + 1 < argc) hours = window_hours(argv[++i], 24);
     else if (!strcmp(argv[i], "--by") && i + 1 < argc) by = argv[++i];
     else die("usage: ctx usage [--hours N | --days N] [--by session|project|harness|model|account]");
   }
@@ -20704,6 +20739,16 @@ static int usage_report(int argc, char **argv) {
   return 0;
 }
 
+/* A window's length from its argument, in hours: N hours or N days, at most 100 years, so that the
+ * arithmetic on it cannot overflow. Dies, saying so, on anything else. */
+static long window_hours(const char *arg, long per) {
+  char *end;
+  errno = 0;
+  long n = strtol(arg, &end, 10);
+  if (errno || *end || n <= 0 || n > 36500 * 24 / per) die("ctx usage: a window is 1 to %ld %s", 36500 * 24 / per, per == 24 ? "days" : "hours");
+  return n * per;
+}
+
 /* ctx usage waste: spend lost to three habits, each counted in full over a window, and their union,
  * since one response can be several. A rebuild: a response that wrote WASTE_REBUILD_TOKENS or more
  * tokens to the cache after the cache's time to live had passed since its session's previous
@@ -20723,15 +20768,27 @@ static int usage_report(int argc, char **argv) {
 #define WASTE_LARGE_CONTEXT 400000
 #define WASTE_BAR_PERCENT 10
 #define WASTE_ROWS 20
+ /* A window is of whole seconds at both edges. Stored times may carry milliseconds, which sort before the
+ * Z, so the first is the start's seconds without its Z, which every time in that second is at or past,
+ * and the last is the end's seconds followed by a character that sorts after any time in that second:
+ * a time is in the window when it is at or past the first and before the last. */
+static void waste_bounds(time_t now, long hours, char since[32], char until[32]) {
+  iso_time(now - (time_t)hours * 3600, since);
+  iso_time(now, until);
+  since[19] = 0;
+  until[19] = '~';
+  until[20] = 0;
+}
+
 #define WASTE_OFF " EXISTS (SELECT 1 FROM ctx_meta WHERE key = 'usage_waste' AND value = 'off')"
 
 /* The window's responses, and the ids of those that are rebuilds: found among the sessions that wrote
  * that much at all, with the response before each, which may be older than the window. */
 #define WASTE_WINDOW                                                                                                                                  \
   "w AS MATERIALIZED (SELECT id, session, parent, project, model, at, coalesce(dollars, 0) AS d, dollars IS NULL AS np, write_5m AS w5, write_1h AS w1,"  \
-  " input + write_5m + write_1h + cache_read AS sz FROM ctx_usage WHERE at >= ?1 AND at <= ?2),"                                                      \
+  " input + write_5m + write_1h + cache_read AS sz FROM ctx_usage WHERE at >= ?1 AND at < ?2),"                                                      \
   " rbs AS MATERIALIZED (SELECT id FROM (SELECT id, at, write_5m AS w5, write_1h AS w1, lag(at) OVER (PARTITION BY session ORDER BY at, id) AS prev"     \
-  "  FROM ctx_usage WHERE at <= ?2 AND session IN (SELECT session FROM w WHERE w5 >= " STR(WASTE_REBUILD_TOKENS) " OR w1 >= " STR(WASTE_REBUILD_TOKENS) "))" \
+  "  FROM ctx_usage WHERE at < ?2 AND session IN (SELECT session FROM w WHERE w5 >= " STR(WASTE_REBUILD_TOKENS) " OR w1 >= " STR(WASTE_REBUILD_TOKENS) "))" \
   " WHERE at >= ?1 AND prev IS NOT NULL AND ((w5 >= " STR(WASTE_REBUILD_TOKENS) " AND unixepoch(at, 'subsec') - unixepoch(prev, 'subsec') >= " STR(WASTE_IDLE_5M) ")" \
   "  OR (w1 >= " STR(WASTE_REBUILD_TOKENS) " AND unixepoch(at, 'subsec') - unixepoch(prev, 'subsec') >= " STR(WASTE_IDLE_1H) ")))"
 
@@ -20743,8 +20800,7 @@ typedef struct {
 /* The rebuilds' dollars and all dollars in a window, the part of the report that doctor shows. */
 static int waste_rebuilds(sqlite3 *db, time_t now, long days, double *spend, double *rebuild) {
   char since[32], until[32];
-  iso_time(now - (time_t)days * 86400, since);
-  iso_time(now, until);
+  waste_bounds(now, days * 24, since, until);
   sqlite3_stmt *q = NULL;
   if (sqlite3_prepare_v2(db, "WITH " WASTE_WINDOW " SELECT coalesce(sum(w.d), 0), coalesce(sum(CASE WHEN w.id IN (SELECT id FROM rbs) THEN w.d ELSE 0 END), 0) FROM w",
                          -1, &q, NULL) != SQLITE_OK) {
@@ -20777,8 +20833,8 @@ static int usage_waste(int argc, char **argv) {
   long hours = 7 * 24;
   int days = 1, sessions = 0, sw = 0;
   for (int i = 0; i < argc; i++) {
-    if (!strcmp(argv[i], "--hours") && i + 1 < argc && atol(argv[i + 1]) > 0) hours = atol(argv[++i]), days = 0;
-    else if (!strcmp(argv[i], "--days") && i + 1 < argc && atol(argv[i + 1]) > 0) hours = atol(argv[++i]) * 24, days = 1;
+    if (!strcmp(argv[i], "--hours") && i + 1 < argc) hours = window_hours(argv[++i], 1), days = 0;
+    else if (!strcmp(argv[i], "--days") && i + 1 < argc) hours = window_hours(argv[++i], 24), days = 1;
     else if (!strcmp(argv[i], "--by") && i + 1 < argc && (!strcmp(argv[i + 1], "project") || !strcmp(argv[i + 1], "session"))) sessions = !strcmp(argv[++i], "session");
     else if (argc == 1 && !strcmp(argv[i], "--off")) sw = 1;
     else if (argc == 1 && !strcmp(argv[i], "--on")) sw = 2;
@@ -20795,11 +20851,10 @@ static int usage_waste(int argc, char **argv) {
   fold_cache fcache = {0};
   sqlite3_create_function(db, "ctx_project_fold", 1, SQLITE_UTF8, &fcache, sql_project_fold, NULL, NULL);
   char since[32], until[32];
-  iso_time(now_time() - (time_t)hours * 3600, since);
-  iso_time(now_time(), until);
+  waste_bounds(now_time(), hours, since, until);
   /* every response of a session that is a subagent's and is long: the sessions are found first, and only among those in the window */
   sqlite3_stmt *q = db_prepare(db,
-      "WITH " WASTE_WINDOW ", longs AS MATERIALIZED (SELECT session FROM ctx_usage WHERE at <= ?2 AND session IN"
+      "WITH " WASTE_WINDOW ", longs AS MATERIALIZED (SELECT session FROM ctx_usage WHERE at < ?2 AND session IN"
       "  (SELECT session FROM w WHERE parent IS NOT NULL AND parent <> '') GROUP BY session HAVING count(*) >= " STR(WASTE_LONG_RESPONSES) "),"
       " f AS MATERIALIZED (SELECT w.*, w.id IN (SELECT id FROM rbs) AS rb, w.parent IS NOT NULL AND w.parent <> '' AND w.session IN (SELECT session FROM longs) AS ll,"
       "  w.sz > " STR(WASTE_LARGE_CONTEXT) " AS lg FROM w)"

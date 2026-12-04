@@ -1302,13 +1302,16 @@ pass, and so does a read whose output only counts or tests: piped into `wc`, or
 into `grep` with `-c`, `-q`, `-l` or `-L` (`env | grep -c KEY`, `grep -q KEY .env`).
 The body of a here-document is text, not commands, unless it is handed to a
 shell (`bash <<EOF`), so a script that mentions `cat .env` in a string passes.
-Quoted text is an argument, not shell, so `jq '.env | has("x")' settings.json`
-and `grep -rn ".env" src/` pass: the pattern, filter or script a command takes
-(the first word of `jq`, `yq`, `grep`, `rg`, `sed` and `awk` that is no option's,
-or the one `-e` gives) is no file. A path that names a secret file is still turned
-back, quoted or not (`jq . .env`, `cat ".env"`), and so is a `$( )` inside double
-quotes. Text handed to `sh`, `bash`, `eval`, `xargs`, `ssh` or an interpreter is
-scanned as written.
+The filter of `jq` and `yq` is text, not a path, so `jq '.env | has("x")' settings.json`
+and `jq 'has("env")' f.json` pass, quoted text with a `|` or parentheses in it included. It is
+the first word after the options, and the options are read as `jq` has them: one it does not know
+leaves every word after it a path, `-f` and `--from-file` give a file, which is checked, and
+`--rawfile`, `--slurpfile` and `--argfile` take a name and a file. Nothing else is exempt: a
+pattern or program given to `grep`, `rg`, `sed` or `awk` is scanned like any other word, so
+`grep '.env' f` is turned back though it reads nothing, and `awk 'BEGIN{system("cat .env")}'` is
+too. A path that names a secret file is turned back quoted or not (`jq . .env`, `cat ".env"`), and
+so is a `$( )` inside double quotes. A path built by a command substitution
+(`cat "$(echo .env)"`) is not seen.
 It is a word match, not a parser, so it only stops plain reads.
 
 `ctx guard post` is a `PostToolUse` hook. It applies the archive's redaction rules
@@ -1667,8 +1670,8 @@ line, so the status line passes its JSON on to `ctx usage limits-in`, which reco
 and weekly readings and the share of the context window in use, tied to the account of the
 session's config folder. It prints nothing, creates nothing, always exits 0 (with no archive or
 no `HOME` too), makes its writes in one transaction, and keeps a reading only when it differs from
-the one before. It reads the login from `.claude.json` at most every ten minutes, and again as soon
-as that file has changed, so a new login shows at once. A status line script that reads its JSON from standard input can
+the one before. It reads the login from `.claude.json` at most every ten minutes, and again, once a minute at
+most, when that file has changed, so a new login shows within a minute. A status line script that reads its JSON from standard input can
 pass it on like this (bash):
 
 ```sh
@@ -1691,14 +1694,14 @@ not shown as spend there.
 **Whose reading it is.** A config folder holds one login at a time, but a status line reports
 for its session, and a session started under the login before a `/login` goes on reporting that
 account's week for as long as it runs, up to hours. So the folder's login is not always the
-account a reading belongs to. A weekly limit resets at the same hour of the week every week, so
-the reset a weekly reading names, to the nearest hour, says whose it is: the account that holds at
-least 5 readings of that hour and three in four of them owns it, and a reading of that hour goes
-to the owner whoever is logged in. Two accounts that reset in the same hour of the week have no
-owner, and the folder's login stands. Each hourly scan also moves readings already stored under
-another account than their week's owner to the owner; one that would land on a reading the owner
-already has at that second is dropped. Context readings (the window 0 rows) carry no reset and
-are left as stored.
+account a reading belongs to. A reading is stored under the folder's login, and the hourly scan
+puts it right: the readings of one weekly reset (resets within 60 seconds of each other count as
+one) all go to the account that holds at least 5 of them and three in four. Two accounts have
+different resets, so each keeps its own, even when they fall in the same hour of the week; where
+no account holds three in four, as when one reset serves both, every reading stays under the
+login it was stored with. A reading that would land on one the owner already has at that second is
+dropped. Context readings (the window 0 rows) carry no reset and are left as stored, and so are the
+few readings of a week too thin to settle.
 
 **At session start**, the context ctx adds gains one line about the last 24 hours when it is worth
 saying: per subscription account, its provider and plan, the week's share used and when it resets,
