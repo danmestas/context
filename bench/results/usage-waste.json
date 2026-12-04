@@ -5,14 +5,14 @@
  "order": 70,
  "date": "2026-12-04",
  "good_until": "2027-03-04",
- "commit": "4ad94f0e470c",
+ "commit": "6693e6f30fe5",
  "command": "make ctx && sqlite3 ~/.ctx/ctx.sqlite \".backup COPY\" && CTX_DB=COPY CTX_NOW=2026-12-03T22:00:00Z ./ctx usage waste --days 14 (five runs, median); CTX_DB=COPY ./ctx doctor with the line on and off (fifteen runs each); the independent recount is a Python script that reads the same rows and applies the three definitions one response at a time",
  "conditions": {
-  "build": "ctx at check-in 4ad94f0e470c on the usage-waste branch, run only against a copy of the live archive made with sqlite3 .backup; the live archive was never opened by it",
+  "build": "ctx at check-in 6693e6f30fe5 on the usage-waste branch, run only against a copy of the live archive made with sqlite3 .backup; the live archive was never opened by it",
   "archive": "a fresh copy of the archive taken 4 December after the first run: 113,005 responses in the window (14 days to 3 December 22:00 UTC): 104,704 from Claude Code, 7,987 from pic and 314 from Codex",
   "hand figures": "the brief's hand-computed numbers for the same window: total about $11,800, rebuild about $3,070 (26%), long-lived about $3,950 (33%), large about $5,150 (44%), union about $7,000. The brief's author has since said the hand rebuild counted every subagent response (non-empty parent) that wrote 100,000 or more tokens to the cache, with no gap condition, and left out main sessions",
   "bars": "set in the brief before any run: each figure within 3% of the hand figure or every difference explained; under 2 seconds for --days 14 on the archive copy, median of 5; under 50 ms added to ctx doctor",
-  "definitions": "a rebuild writes 100,000 or more tokens to the cache after the cache has expired: write_5m of 100,000 or more when the same session's previous response, whenever it was, is 5 minutes or more earlier, or write_1h of 100,000 or more when it is an hour or more earlier; a long-lived subagent response is any response in a session with a parent that has 200 or more responses up to the window's end; a large context response has input plus both cache writes plus cache read over 400,000. Times are compared as the ISO strings in the at column. The first build counted 100,000 across both tiers after 5 minutes whichever tier, and found $3,538; the rule above replaced it after the brief's author found the hand query's rebuild was a different thing",
+  "definitions": "a rebuild writes 100,000 or more tokens to the cache after the cache has expired: write_5m of 100,000 or more when the same session's previous response, whenever it was, is 5 minutes or more earlier, or write_1h of 100,000 or more when it is an hour or more earlier; a long-lived subagent response is any response in a session with a parent that has 200 or more responses up to the window's end; a large context response has input plus both cache writes plus cache read over 400,000. Times are compared as the ISO strings in the at column. The first build counted 100,000 across both tiers after 5 minutes whichever tier, and found $3,538; the rule above replaced it after the brief's author found the hand query's rebuild was a different thing. A window is of whole seconds at both edges, so a stored time with milliseconds is counted in its second",
   "doctor": "the line reads a figure the hourly scan keeps in ctx_meta, so doctor does no query of the usage table; the scan's own cost for it is one query of about 0.1 s",
   "hand check": "the three kinds were also counted by a separate script that walks each session's responses in order; it matched the SQL to the dollar on the all-harness window and on the Claude Code only window"
  },
@@ -50,7 +50,7 @@
   },
   {
    "label": "ctx usage waste --days 14 on the archive copy",
-   "value": "median 431 ms of 5 runs (399 to 463 ms; a cold first run earlier took 1.4 s)",
+   "value": "median 479 ms of 5 runs (424 to 855 ms; the first run, with a cold cache, 855 ms)",
    "note": "the first version of the query took 4.2 s: the rebuild test ran again for each of the five sums that use it, until the window and the rebuild ids were computed once; the previous response is found with a window function over the sessions that wrote that much at all, not per response"
   },
   {
