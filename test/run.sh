@@ -5413,14 +5413,21 @@ def row(session, at, dollars, project, parent=None, model="claude-opus-5-5", inp
     db.execute("INSERT INTO ctx_usage(harness, session, parent, msg, project, account, model, at, input, write_5m, write_1h, cache_read, output, dollars)"
                " VALUES ('claude', ?, ?, ?, ?, 'anthropic:w@example.test', ?, ?, ?, ?, ?, ?, 10, ?)",
                (session, parent, "m%d" % n[0], project, model, at, inp, w5, w1, rd, dollars))
-# rebuilds: 100K written to the cache, 5 minutes or more after the session's previous response
+# rebuilds: 100K written to the cache, after the cache's time to live: 5 minutes for a 5-minute write, an hour for a 1-hour write
 row("M1", "2026-12-01T10:00:00Z", 1, "alpha", w5=150000)            # the first response is never a rebuild
 row("M1", "2026-12-01T10:04:59Z", 2, "alpha", w5=120000)            # 4 min 59 s after it
-row("M1", "2026-12-01T10:10:00Z", 4, "alpha", w5=60000, w1=40000)   # 5 min 1 s, 100000 across both tiers: a rebuild
-row("M1", "2026-12-01T10:15:00Z", 8, "alpha", w1=100000)            # exactly 5 minutes: a rebuild
+row("M1", "2026-12-01T10:10:00Z", 4, "alpha", w5=100000)            # 5 min 1 s: a rebuild
+row("M1", "2026-12-01T10:15:00Z", 8, "alpha", w5=100000)            # exactly 5 minutes: a rebuild
 row("M1", "2026-12-01T10:30:00Z", 16, "alpha", w5=99999)            # one token short
 row("M2", "2026-11-20T10:00:00Z", 1000, "alpha")                    # before the window, so not in it; but it is the previous response
 row("M2", "2026-12-02T09:00:00Z", 32, "alpha", w5=200000)           # first in the window, a rebuild
+# a 1-hour write waits an hour: 20 minutes and 59 min 59 s are not rebuilds, an hour is; 100000 across the two tiers is neither
+row("M6", "2026-12-01T20:00:00Z", 0.5, "zeta", w1=100000)
+row("M6", "2026-12-01T20:20:00Z", 1, "zeta", w1=100000)
+row("M6", "2026-12-01T21:19:59Z", 2, "zeta", w1=100000)
+row("M6", "2026-12-01T22:19:59Z", 4, "zeta", w1=100000)
+row("M6", "2026-12-01T22:30:00Z", 8, "zeta", w5=60000, w1=40000)
+row("M6", "2026-12-01T23:00:00Z", 16, "zeta", w5=100000)             # a 5-minute write after half an hour: a rebuild
 # large context: over 400000 tokens
 row("M3", "2026-12-02T10:00:00Z", 64, "beta", inp=100000, rd=300001)
 row("M3", "2026-12-02T10:01:00Z", 128, "beta", inp=100000, rd=300000)  # exactly 400000: not over
@@ -5441,19 +5448,20 @@ row("Z0", "2026-11-26T21:59:59Z", 4096, "delta", inp=10)
 row("Z2", "2026-11-26T10:00:00Z", 8192, "delta", inp=10)
 db.commit()
 PY
-# total 688.25: rebuild 300 (4, 8, 32, 256), long-lived 100, large 320 (64, 256), the union 464
+# total 719.75: rebuild 320 (4, 8, 32, 256, 4, 16), long-lived 100, large 320 (64, 256), the union 484
 CTX_NOW=2026-12-03T22:00:00Z "$CTX" usage waste > "$T/waste.out" || fail "usage waste runs"
-head -1 "$T/waste.out" | grep -q '^Waste in the last 7 days, by project: \$688.25 at API prices, 6[0-9][0-9] responses\.$' || fail "waste's first line: $(head -1 "$T/waste.out")"
-awk '$1 == "rebuild" && $2 == "$300.00" && $3 == "43.6%" && $4 == 4 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "rebuild: $(cat "$T/waste.out")"
-awk '$1 == "long-lived" && $2 == "subagent" && $3 == "$100.00" && $4 == "14.5%" && $5 == 200 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "long-lived subagent: $(cat "$T/waste.out")"
-awk '$1 == "large" && $2 == "context" && $3 == "$320.00" && $4 == "46.5%" && $5 == 2 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "large context: $(cat "$T/waste.out")"
-awk '$1 == "any" && $2 == "of" && $3 == "the" && $4 == "three" && $5 == "$464.00" && $6 == "67.4%" && $7 == 205 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "the union counts the overlap once: $(cat "$T/waste.out")"
+head -1 "$T/waste.out" | grep -q '^Waste in the last 7 days, by project: \$719.75 at API prices, 6[0-9][0-9] responses\.$' || fail "waste's first line: $(head -1 "$T/waste.out")"
+awk '$1 == "rebuild" && $2 == "$320.00" && $3 == "44.5%" && $4 == 6 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "rebuild: $(cat "$T/waste.out")"
+awk '$1 == "long-lived" && $2 == "subagent" && $3 == "$100.00" && $4 == "13.9%" && $5 == 200 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "long-lived subagent: $(cat "$T/waste.out")"
+awk '$1 == "large" && $2 == "context" && $3 == "$320.00" && $4 == "44.5%" && $5 == 2 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "large context: $(cat "$T/waste.out")"
+awk '$1 == "any" && $2 == "of" && $3 == "the" && $4 == "three" && $5 == "$484.00" && $6 == "67.2%" && $7 == 207 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "the union counts the overlap once: $(cat "$T/waste.out")"
 # by project, the worst first: the share is of the project's own spend
 awk '$NF == "gamma" && $1 == "256.00" && $2 == "90.9%" && $3 == "256.00" && $4 == "0.00" && $5 == "256.00" && $6 == "281.50" { a = 1 }
+     $NF == "zeta" && $1 == "20.00" && $3 == "20.00" && $6 == "31.50" { z = 1 }
      $NF == "beta" && $1 == "164.00" && $2 == "48.0%" && $3 == "0.00" && $4 == "100.00" && $5 == "64.00" && $6 == "341.75" { b = 1 }
      $NF == "alpha" && $1 == "44.00" && $2 == "67.7%" && $3 == "44.00" && $6 == "65.00" { c = 1 }
      $NF == "delta" { d = 1 }
-     END { exit !(a && b && c && !d) }' "$T/waste.out" || fail "waste by project: $(cat "$T/waste.out")"
+     END { exit !(a && b && c && z && !d) }' "$T/waste.out" || fail "waste by project: $(cat "$T/waste.out")"
 [ "$(awk '$NF == "gamma" || $NF == "beta" || $NF == "alpha" { printf "%s ", $NF }' "$T/waste.out")" = "gamma beta alpha " ] || fail "worst project first: $(cat "$T/waste.out")"
 # by session: which agent to fix, with its project, model and parent
 CTX_NOW=2026-12-03T22:00:00Z "$CTX" usage waste --by session > "$T/waste-s.out" || fail "usage waste --by session runs"

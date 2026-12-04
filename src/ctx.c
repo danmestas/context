@@ -20706,8 +20706,9 @@ static int usage_report(int argc, char **argv) {
 
 /* ctx usage waste: spend lost to three habits, each counted in full over a window, and their union,
  * since one response can be several. A rebuild: a response that wrote WASTE_REBUILD_TOKENS or more
- * tokens to the cache when its session's previous response was WASTE_REBUILD_IDLE seconds or more
- * earlier, which is the cache having run out; a session's first response is not one. A long-lived
+ * tokens to the cache after the cache's time to live had passed since its session's previous
+ * response: WASTE_IDLE_5M seconds for a 5-minute write, WASTE_IDLE_1H for a 1-hour one, which is the
+ * cache having run out; a session's first response is not one. A long-lived
  * subagent: a response in a subagent session that had WASTE_LONG_RESPONSES responses or more up to
  * the window's end, every response of it, since each reads the whole of its long context. A large
  * context: a response whose context, its input and both cache writes and the cache read, is over
@@ -20716,7 +20717,8 @@ static int usage_report(int argc, char **argv) {
 #define WASTE_STR_(x) #x
 #define STR(x) WASTE_STR_(x)
 #define WASTE_REBUILD_TOKENS 100000
-#define WASTE_REBUILD_IDLE 300
+#define WASTE_IDLE_5M 300
+#define WASTE_IDLE_1H 3600
 #define WASTE_LONG_RESPONSES 200
 #define WASTE_LARGE_CONTEXT 400000
 #define WASTE_BAR_PERCENT 10
@@ -20726,12 +20728,12 @@ static int usage_report(int argc, char **argv) {
 /* The window's responses, and the ids of those that are rebuilds: found among the sessions that wrote
  * that much at all, with the response before each, which may be older than the window. */
 #define WASTE_WINDOW                                                                                                                                  \
-  "w AS MATERIALIZED (SELECT id, session, parent, project, model, at, coalesce(dollars, 0) AS d, dollars IS NULL AS np, write_5m + write_1h AS wr,"       \
+  "w AS MATERIALIZED (SELECT id, session, parent, project, model, at, coalesce(dollars, 0) AS d, dollars IS NULL AS np, write_5m AS w5, write_1h AS w1,"  \
   " input + write_5m + write_1h + cache_read AS sz FROM ctx_usage WHERE at >= ?1 AND at <= ?2),"                                                      \
-  " rbs AS MATERIALIZED (SELECT id FROM (SELECT id, at, write_5m + write_1h AS wr, lag(at) OVER (PARTITION BY session ORDER BY at, id) AS prev"      \
-  "  FROM ctx_usage WHERE at <= ?2 AND session IN (SELECT session FROM w WHERE wr >= " STR(WASTE_REBUILD_TOKENS) "))"                                 \
-  " WHERE at >= ?1 AND wr >= " STR(WASTE_REBUILD_TOKENS) " AND prev IS NOT NULL"                                                                      \
-  "  AND unixepoch(at, 'subsec') - unixepoch(prev, 'subsec') >= " STR(WASTE_REBUILD_IDLE) ")"
+  " rbs AS MATERIALIZED (SELECT id FROM (SELECT id, at, write_5m AS w5, write_1h AS w1, lag(at) OVER (PARTITION BY session ORDER BY at, id) AS prev"     \
+  "  FROM ctx_usage WHERE at <= ?2 AND session IN (SELECT session FROM w WHERE w5 >= " STR(WASTE_REBUILD_TOKENS) " OR w1 >= " STR(WASTE_REBUILD_TOKENS) "))" \
+  " WHERE at >= ?1 AND prev IS NOT NULL AND ((w5 >= " STR(WASTE_REBUILD_TOKENS) " AND unixepoch(at, 'subsec') - unixepoch(prev, 'subsec') >= " STR(WASTE_IDLE_5M) ")" \
+  "  OR (w1 >= " STR(WASTE_REBUILD_TOKENS) " AND unixepoch(at, 'subsec') - unixepoch(prev, 'subsec') >= " STR(WASTE_IDLE_1H) ")))"
 
 typedef struct {
   double spend, dollars[4]; /* rebuild, long-lived, large, any */
@@ -20840,7 +20842,7 @@ static int usage_waste(int argc, char **argv) {
   puts(".");
   if (all.responses) {
     static const char *const name[4] = {"rebuild", "long-lived subagent", "large context", "any of the three"};
-    static const char *const what[4] = {"wrote 100K tokens or more to the cache 5 minutes or more after the session's last response",
+    static const char *const what[4] = {"wrote 100K tokens or more to the cache after it had expired: 5 minutes idle, 1 hour for a 1-hour write",
                                         "in a subagent that had 200 responses or more by the window's end",
                                         "with a context over 400K tokens", "counted once however many apply"};
     for (int k = 0; k < 4; k++) {

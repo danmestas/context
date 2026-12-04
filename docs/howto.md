@@ -1624,18 +1624,20 @@ ctx usage waste --hours 12
 
 ```
 Waste in the last 14 days, by project: $13,152.71 at API prices, 113005 responses.
-  rebuild                $3,538.36   26.9%   2166 responses  wrote 100K tokens or more to the cache 5 minutes or more after the session's last response
+  rebuild                $3,487.93   26.5%   2148 responses  wrote 100K tokens or more to the cache after it had expired: 5 minutes idle, 1 hour for a 1-hour write
   long-lived subagent    $4,669.67   35.5%  23427 responses  in a subagent that had 200 responses or more by the window's end
   large context          $5,003.57   38.0%  21640 responses  with a context over 400K tokens
-  any of the three       $7,938.26   60.4%  37378 responses  counted once however many apply
+  any of the three       $7,923.95   60.2%  37367 responses  counted once however many apply
      waste of spend    rebuild       long      large      spend  project
-   3944.67   73.5%    1615.59    2963.05    2458.67    5366.64  pi-c
+   3941.88   73.5%    1606.89    2963.05    2458.67    5366.64  pi-c
 ```
 
-- A **rebuild** is a response that wrote 100,000 or more tokens to the cache (`write_5m` plus
-  `write_1h`) when its session's previous response was 5 minutes or more earlier, which is the
-  cache having run out. The previous response is the session's own, whenever it was, so the first
-  response in the window can be a rebuild; a session's first response never is.
+- A **rebuild** is a response that wrote 100,000 or more tokens to the cache after the cache had
+  expired: `write_5m` of 100,000 or more when its session's previous response was 5 minutes or
+  more earlier, or `write_1h` of 100,000 or more when it was an hour or more earlier. A 1-hour
+  write after 20 minutes is the cache still holding, so it is no rebuild, and 100,000 split across
+  the two tiers is neither. The previous response is the session's own, whenever it was, so the
+  first response in the window can be a rebuild; a session's first response never is.
 - A **long-lived subagent** response is any response in a subagent session (one with a parent)
   that had 200 responses or more up to the window's end, counted over its whole life; each of them
   reads its whole long context.
@@ -1651,7 +1653,7 @@ share of the last 7 days' spend that was rebuilds against a bar of 10%, `ok` und
 `checking` over it, never a problem:
 
 ```
-checking  waste   rebuilds 36% of spend over 7 days (bar 10%)
+checking  waste   rebuilds 35% of spend over 7 days (bar 10%)
 ```
 
 The hourly scan works the figure out and keeps it, so doctor adds nothing to its time; the line
