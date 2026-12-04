@@ -3702,20 +3702,9 @@ done
 for c in 'cat .env.example' 'source .env && make' 'set -a; . ./.env; set +a; ./run' 'echo X=1 >> .env' 'ls -la .env' 'cat ~/.ssh/id_ed25519.pub' 'printenv HOME' 'env FOO=1 make' 'cat README.md' 'rm .env.bak' 'env | grep -c KEY' 'printenv | wc -l' 'env | grep -q AWS_' 'grep -q KEY .env' 'grep -lc KEY .env' 'cat .env | wc -l' 'env | FOO=1 grep --count KEY' 'python3 - <<EOF\nprint(cat .env)\nEOF' 'cat > notes.md <<END\ncat ~/.netrc\nEND\nls'; do
   [ -z "$(guard Bash "{\"command\":\"$c\"}")" ] || fail "a command that prints no secret passes: $c"
 done
-# The filter of jq and yq is text, not a path, and quoted it may hold .env, env, a pipe or
-# parentheses. Nothing else is exempt: a pattern or program that grep, rg, sed or awk is given is
-# scanned like any other word, and every word that jq or yq takes as a file is a path.
+# Commands that read a secret file through a tool that takes a pattern or program first, as the
+# word match has always read them: each is turned back.
 gcmd() { guard Bash "{\"command\":$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1")}"; }
-while IFS= read -r c; do
-  [ -z "$(gcmd "$c")" ] || fail "a quoted jq filter that is no path passes: $c"
-done <<'EOF'
-jq 'has("env")' ~/.claude/settings.json
-jq '.env' ~/.claude/settings.json
-jq '.env | has("x")' ~/.claude/settings.json
-jq -r '.a, .env' f.json
-jq -n --arg k v '.env' f.json
-yq '.env' f.yaml
-EOF
 while IFS= read -r c; do
   gcmd "$c" | grep -q '"deny"' || fail "a secret file named as a path is turned back: $c"
 done <<'EOF'
@@ -3751,6 +3740,9 @@ awk '{print}' .env
 awk -f p.awk .env
 awk 'BEGIN{system("cat .env")}'
 awk 'BEGIN{while((getline l < ".env")>0) print l}'
+jq . .env''
+jq .env -f
+jq $'a\' x '; cat .env; echo ''
 EOF
 guard Read "{\"file_path\":\"$GP/.env\"}" | grep -q '"deny"' || fail "Read of .env is turned back"
 guard read '{"path":"deploy/.env.production"}' | grep -q '"deny"' || fail "pic's read of .env.production is turned back"
@@ -5387,63 +5379,6 @@ OUT=$(SL 1 2 | env -u CTX_DB HOME="$T/nohome" "$CTX" usage limits-in 2>&1) || fa
 OUT=$(SL 1 2 | env -u CTX_DB -u HOME "$CTX" usage limits-in 2>&1) || fail "limits-in exits 0 with no HOME"
 [ -z "$OUT" ] || fail "limits-in is silent with no HOME: $OUT"
 
-# A reading belongs to the login of the session that sent it, and the folder holds only the
-# latest login: right after a /login, and for a session started under the one before, the folder's
-# login is the wrong one. A reading is stored under the folder's login; the hourly scan moves the
-# readings of a week, named by its exact reset, to the account that holds nearly all of them.
-export CTX_DB="$T/lwk/ctx.sqlite"
-mkdir -p "$T/lwk"
-"$CTX" init >/dev/null
-LC="$T/lwkcfg"
-mkdir -p "$LC/projects/-w-x"
-RA=$(ep 2026-12-09T03:00:00Z); RB=$(ep 2026-12-09T22:00:00Z)
-AA=anthropic:first@example.test; AB=anthropic:second@example.test
-login first@example.test
-for m in 00 01 02 03 04 05 06 07; do LI s1 $((10 + ${m#0})) $RA 2026-12-03T10:${m}:00Z; done
-[ "$(U "SELECT count(*) FROM ctx_limit WHERE account = '$AA' AND window = 10080")" = 8 ] || fail "the first login's eight readings: $(U "SELECT account, used FROM ctx_limit")"
-login second@example.test # a /login in the same folder
-LI s2 1 $RB 2026-12-03T10:20:00Z
-[ "$(U "SELECT account FROM ctx_limit WHERE resets_at = $RB")" = "$AB" ] || fail "the first reading after a /login is the new login's: $(U "SELECT account, at, resets_at FROM ctx_limit WHERE resets_at = $RB")"
-LI s1 18 $RA 2026-12-03T10:21:00Z # the session that started under the first login goes on
-for m in 22 23 24 25 26 27 28; do LI s2 $((${m#0} - 20)) $RB 2026-12-03T10:${m}:00Z; done
-LI s1 19 $RA 2026-12-03T10:40:00Z
-[ "$(U "SELECT account, count(*) FROM ctx_limit WHERE resets_at = $RB GROUP BY account")" = "$AB 8" ] || fail "the second login's week is its own: $(U "SELECT account, used, at FROM ctx_limit WHERE resets_at = $RB")"
-[ "$(U "SELECT account, count(*) FROM ctx_limit WHERE resets_at = $RA GROUP BY account")" = "$AA 8
-$AB 2" ] || fail "a reading is stored under the folder's login as it stands: $(U "SELECT account, used, at FROM ctx_limit WHERE resets_at = $RA")"
-# readings stored under the wrong login are put right from the week they name; one that would
-# land on a reading the right account has at that second is dropped
-U "INSERT INTO ctx_limit(account, window, at, used, resets_at, session, source) VALUES ('$AA', 10080, '2026-12-03T10:20:30Z', 1.0, $RB, NULL, 'statusline'), ('$AA', 10080, '2026-12-03T10:22:00Z', 9.0, $RB, NULL, 'statusline'), ('$AA', 0, '2026-12-03T10:20:40Z', 40.0, NULL, 's2', 'statusline')" >/dev/null
-CLAUDE_CONFIG_DIR="$LC" CODEX_HOME="$T/none" CTX_NOW=2026-12-03T11:00:00Z "$CTX" usage collect >/dev/null
-[ "$(U "SELECT account, count(*) FROM ctx_limit WHERE window = 10080 GROUP BY account, resets_at")" = "$AA 10
-$AB 9" ] || fail "stored readings go to the login whose week they name: $(U "SELECT account, resets_at, count(*) FROM ctx_limit WHERE window = 10080 GROUP BY 1, 2")"
-[ "$(U "SELECT account FROM ctx_limit WHERE window = 0")" = "$AA" ] || fail "a context reading is left alone"
-# a new account whose week resets in the same hour of the week as an established one, seven seconds
-# off a week on, is not absorbed into it
-RT1=$(ep 2026-12-16T03:00:00Z); RT2=$((RT1 + 604800 + 7))
-login ta@example.test
-for m in 00 01 02 03 04 05; do LI t1 $((10 + ${m#0})) $RT1 2026-12-10T10:${m}:00Z; done
-login tb@example.test
-for m in 20 21 22 23 24 25 26 27; do LI t2 $((${m#0} - 19)) $RT2 2026-12-10T10:${m}:00Z; done
-CLAUDE_CONFIG_DIR="$LC" CODEX_HOME="$T/none" CTX_NOW=2026-12-10T11:00:00Z "$CTX" usage collect >/dev/null
-[ "$(U "SELECT account, count(*) FROM ctx_limit WHERE resets_at IN ($RT1, $RT2) GROUP BY account")" = "anthropic:ta@example.test 6
-anthropic:tb@example.test 8" ] || fail "a new account is not absorbed by one that resets in the same hour of the week: $(U "SELECT account, resets_at, count(*) FROM ctx_limit WHERE resets_at IN ($RT1, $RT2) GROUP BY 1, 2")"
-# two accounts that share one reset, as after a reset for every account, keep what they have
-RG=$(ep 2026-12-23T03:00:00Z)
-login ga@example.test
-for m in 00 01 02 03 04 05; do LI g1 $((10 + ${m#0})) $RG 2026-12-17T10:${m}:00Z; done
-login gb@example.test
-for m in 20 21 22 23 24 25; do LI g2 $((${m#0} - 19)) $RG 2026-12-17T10:${m}:00Z; done
-CLAUDE_CONFIG_DIR="$LC" CODEX_HOME="$T/none" CTX_NOW=2026-12-17T11:00:00Z "$CTX" usage collect >/dev/null
-[ "$(U "SELECT account, count(*) FROM ctx_limit WHERE resets_at = $RG GROUP BY account")" = "anthropic:ga@example.test 6
-anthropic:gb@example.test 6" ] || fail "a reset every account shares moves nothing: $(U "SELECT account, count(*) FROM ctx_limit WHERE resets_at = $RG GROUP BY 1")"
-# the login file is read again on a change, but not more than once a minute
-RC=$(ep 2027-01-06T03:00:00Z)
-login ca@example.test
-LI c1 1 $RC 2027-01-01T12:00:00Z
-login cb@example.test
-LI c1 2 $RC 2027-01-01T12:00:30Z
-LI c1 3 $RC 2027-01-01T12:01:10Z
-[ "$(U "SELECT account FROM ctx_limit WHERE resets_at = $RC ORDER BY at" | tr '\n' ' ')" = "anthropic:ca@example.test anthropic:ca@example.test anthropic:cb@example.test " ] || fail "a changed login file is read again after a minute: $(U "SELECT account, at FROM ctx_limit WHERE resets_at = $RC ORDER BY at")"
 
 # ctx usage waste: spend lost to three habits, each counted in full, and their union, over a window.
 # The clock is 2026-12-03 22:00 UTC, so seven days back is 2026-11-26 22:00, a time of day that a

@@ -1322,7 +1322,6 @@ static void usage_after_archive(sqlite3 *db, const char *path);
 #define REVIEW_SCAN_MS (60 * 1000) /* the review ledger's share, likewise */
 
 static void usage_scan(sqlite3 *db, int say, long budget_ms);
-static void limits_repair(sqlite3 *db);
 static long window_hours(const char *arg, long per);
 static void doctor_waste(sqlite3 *db, time_t now);
 static void waste_note(sqlite3 *db);
@@ -9226,100 +9225,6 @@ static void heredoc_blank(char *s) {
   }
 }
 
-/* Whether the command a segment begins with is jq or yq: its first word, past assignments and
- * the prefixes sudo, command, exec, time and nohup. */
-static int filter_segment(const char *seg, const char *end) {
-  static const char *const prefixes[] = {"sudo", "command", "exec", "time", "nohup", NULL};
-  for (const char *w = seg; w < end;) {
-    while (w < end && (*w == ' ' || *w == '\t')) w++;
-    const char *we = w, *b = w;
-    while (we < end && *we != ' ' && *we != '\t') {
-      if (*we == '/') b = we + 1;
-      we++;
-    }
-    if (we == w) break;
-    size_t n = (size_t)(we - b);
-    if (memchr(w, '=', (size_t)(we - w)) && (isalpha((unsigned char)*w) || *w == '_')) { w = we; continue; }
-    int skip = 0;
-    for (int p = 0; prefixes[p]; p++) skip |= strlen(prefixes[p]) == n && !strncmp(b, prefixes[p], n);
-    if (skip) { w = we; continue; }
-    return (n == 2 && (!strncmp(b, "jq", 2) || !strncmp(b, "yq", 2)));
-  }
-  return 0;
-}
-
-/* The filter of jq and yq is text, not shell: quoted, it may hold ; & | ( ) or .env or env, and
- * none of it reads a file. In a jq or yq command this hides those characters inside quotes, so the
- * segment and word splits that follow see the filter as one word, and an empty quote as a word of
- * its own, so that no word after it takes its place. Nothing else is touched: a pattern or program
- * given to grep, sed, awk or a shell is scanned as it is written, and so is a double-quoted $( ) or
- * backticks. */
-static void mask_quoted(char *s) {
-  static const char special[] = ";&|()\n \t'\"`";
-  char *seg = s;
-  for (char *c = s; *c; c++) {
-    if (*c == '\\' && c[1]) { c++; continue; }
-    if (*c != '\'' && *c != '"') {
-      if (strchr(";&|()\n", *c)) seg = c + 1;
-      continue;
-    }
-    char q = *c, *e = c + 1;
-    while (*e && *e != q) e += q == '"' && *e == '\\' && e[1] ? 2 : 1;
-    if (!*e) break; /* unclosed: left as it is */
-    int live = 0;
-    if (q == '"')
-      for (char *t = c + 1; t < e && !live; t++) live = *t == '`' || (*t == '$' && t[1] == '(');
-    if (!live && filter_segment(seg, c)) {
-      if (e == c + 1) *c = 0x1f;
-      else
-        for (char *t = c + 1; t < e; t++) {
-          const char *at = *t ? strchr(special, *t) : NULL;
-          if (at) *t = (char)(0x14 + (at - special));
-        }
-    }
-    c = e;
-  }
-}
-
-/* Marks the word of a jq or yq command that is its filter, which is text and no file: the first
- * word that is no option's. Options are read as jq has them and anything else ends the reading with
- * nothing marked, so that every word after an option this does not know is checked as a path:
- * -f and --from-file give a file, and --rawfile, --slurpfile and --argfile take a name and a file. */
-static void text_words(char **words, int i, int nw, char *text) {
-  static const char *const flags[] = {"--null-input", "--raw-input", "--slurp", "--raw-output", "--join-output", "--ascii-output", "--compact-output",
-                                      "--color-output", "--monochrome-output", "--sort-keys", "--exit-status", "--tab", "--seq", "--stream", "--unbuffered",
-                                      "--args", "--jsonargs", "--binary", NULL};
-  static const char *const two[] = {"--arg", "--argjson", "--slurpfile", "--rawfile", "--argfile", NULL};
-  const char *verb = strrchr(words[i], '/') ? strrchr(words[i], '/') + 1 : words[i];
-  if (strcmp(verb, "jq") && strcmp(verb, "yq")) return;
-  for (int k = i + 1; k < nw; k++) {
-    const char *w = words[k];
-    if (!strcmp(w, "--")) {
-      if (k + 1 < nw) text[k + 1] = 1;
-      return;
-    }
-    if (w[0] != '-' || !w[1]) {
-      text[k] = 1;
-      return;
-    }
-    if (w[1] == '-') {
-      int known = 0;
-      for (int f = 0; flags[f] && !known; f++) known = !strcmp(w, flags[f]);
-      for (int f = 0; two[f] && !known; f++)
-        if (!strcmp(w, two[f])) known = 1, k += 2;
-      if (!known && !strcmp(w, "--indent")) known = 1, k += 1;
-      if (!known) return;
-      continue;
-    }
-    for (const char *f = w + 1; *f; f++) {
-      if (strchr("nRrjascCMSebhV", *f)) continue;
-      if (*f == 'L' && !f[1]) k++;
-      else return;
-      break;
-    }
-  }
-}
-
 static char *secret_read(const char *cmd) {
   static const char *const readers[] = {"cat", "less", "more", "head", "tail", "bat", "grep", "egrep", "fgrep", "rg", "ag", "awk",
                                         "sed", "xxd", "od", "hexdump", "strings", "base64", "cut", "sort", "uniq", "nl", "tac",
@@ -9327,7 +9232,6 @@ static char *secret_read(const char *cmd) {
   static const char *const prefixes[] = {"sudo", "command", "exec", "time", "nohup", NULL};
   char *copy = dup_text((const unsigned char *)cmd), *found = NULL;
   heredoc_blank(copy);
-  mask_quoted(copy);
   for (char *c = copy; *c; c++) /* segments end at ; & | ( ) and newlines; quotes are dropped */
     if (*c == '\'' || *c == '"' || *c == '`') *c = ' ';
   int piped = 0; /* this segment's output goes into a quiet reader */
@@ -9365,8 +9269,6 @@ static char *secret_read(const char *cmd) {
     int reads = 0;
     for (int r = 0; readers[r]; r++)
       if (!strcmp(verb, readers[r])) reads = 1;
-    char text[256] = {0}; /* a pattern, filter or script is no path */
-    if (reads) text_words(words, i, nw, text);
     for (int k = i; k < nw && !found; k++) {
       const char *w = words[k];
       if (w[0] == '>' || (isdigit((unsigned char)w[0]) && w[1] == '>')) { /* a file written to is not read */
@@ -9378,7 +9280,7 @@ static char *secret_read(const char *cmd) {
         if (secret_file(f)) found = dup_text((const unsigned char *)f);
         continue;
       }
-      if (reads && k > i && !text[k] && secret_file(w)) found = dup_text((const unsigned char *)w);
+      if (reads && k > i && secret_file(w)) found = dup_text((const unsigned char *)w);
     }
   }
   free(copy);
@@ -18268,25 +18170,23 @@ typedef struct {
  * file is large and read once a call; only its oauthAccount object is parsed. Returns 0 when the
  * file exists but cannot be read as JSON (Claude Code mid-write, or a corrupt copy): that says
  * nothing about who is logged in. A missing file, or one with no oauthAccount, is an API key. */
-static void claude_json_path(const char *config, char *path, size_t cap) {
-  struct stat st;
-  const char *home = getenv("HOME");
-  char dflt[4300];
-  snprintf(path, cap, "%s/.claude.json", config);
-  if (home && stat(path, &st)) {
-    snprintf(dflt, sizeof dflt, "%s/.claude", home);
-    if (!strcmp(dflt, config)) snprintf(path, cap, "%s/.claude.json", home);
-  }
-}
-
 static int claude_account(sqlite3 *db, const char *config, usage_account *a) {
   memset(a, 0, sizeof *a);
   snprintf(a->account, sizeof a->account, "anthropic:api-key");
   snprintf(a->plan, sizeof a->plan, "api-key");
   char path[4300];
   size_t len = 0;
-  claude_json_path(config, path, sizeof path);
+  snprintf(path, sizeof path, "%s/.claude.json", config);
   char *text = slurp(path, &len);
+  const char *home = getenv("HOME");
+  char dflt[4300];
+  if (!text && home) {
+    snprintf(dflt, sizeof dflt, "%s/.claude", home);
+    if (!strcmp(dflt, config)) {
+      snprintf(path, sizeof path, "%s/.claude.json", home);
+      text = slurp(path, &len);
+    }
+  }
   if (!text) return 1;
   sqlite3_stmt *q = NULL;
   int ok = 0;
@@ -19171,7 +19071,6 @@ static void usage_scan(sqlite3 *db, int say, long budget_ms) {
   }
   usage_collect(db, &u);
   usage_finish(&u);
-  limits_repair(db);
   waste_note(db);
   if (say) printf("%ld responses (%ld with no price line) and %ld limit readings taken in%s\n", u.rows, u.unpriced, u.readings,
                   u.stopped ? "; out of time, the rest at the next collection" : "");
@@ -20388,84 +20287,11 @@ static void usage_brief(sqlite3 *db, buf *out) {
   free(line.p);
 }
 
-/* Whose a week is. A reading is stored under the config folder's login, but the folder holds one
- * login at a time and a session started under the one before a /login goes on reporting that
- * account's week. A week's reset is the same for every reading of it, give or take a few seconds, and
- * two accounts have different resets unless one reset served every account. So of the readings of a
- * reset the scan moves all to the account that holds at least 5 of them and three in four. Where no
- * account does, as when two accounts share a reset, the logins' labels stand. */
-#define WEEK_DRIFT 60
-#define WEEK_ACCOUNTS 8
-#define WEEK_MISPLACED " WHERE window = 10080 AND source = 'statusline' AND account LIKE 'anthropic:%' AND resets_at BETWEEN ?1 AND ?2 AND account <> ?3"
-
-typedef struct {
-  long long lo, hi;
-  char account[WEEK_ACCOUNTS][200];
-  long n[WEEK_ACCOUNTS], total;
-  int k;
-} week_group;
-
-/* Puts the readings of one reset where they belong. One that would land on a reading the owner has
- * at that second is dropped: the owner's stands. */
-static void week_settle(sqlite3 *db, const week_group *g) {
-  int best = -1;
-  for (int i = 0; i < g->k; i++)
-    if (best < 0 || g->n[i] > g->n[best]) best = i;
-  if (best < 0 || g->n[best] < 5 || g->n[best] * 4 < 3 * g->total) return;
-  static const char *const ops[] = {"UPDATE OR IGNORE ctx_limit SET account = ?3" WEEK_MISPLACED, "DELETE FROM ctx_limit" WEEK_MISPLACED};
-  for (int k = 0; k < 2; k++) {
-    sqlite3_stmt *q = db_prepare(db, ops[k]);
-    sqlite3_bind_int64(q, 1, g->lo);
-    sqlite3_bind_int64(q, 2, g->hi);
-    sqlite3_bind_text(q, 3, g->account[best], -1, SQLITE_STATIC);
-    sqlite3_step(q);
-    sqlite3_finalize(q);
-  }
-}
-
-static void limits_repair(sqlite3 *db) {
-  sqlite3_stmt *q = db_prepare(db, "SELECT resets_at, account, count(*) FROM ctx_limit WHERE window = 10080 AND source = 'statusline'"
-                                   " AND account LIKE 'anthropic:%' AND resets_at IS NOT NULL GROUP BY resets_at, account ORDER BY resets_at");
-  struct { long long at; char account[200]; long n; } *rows = NULL;
-  size_t n = 0;
-  while (sqlite3_step(q) == SQLITE_ROW) {
-    rows = realloc(rows, (n + 1) * sizeof *rows);
-    if (!rows) die("out of memory");
-    rows[n].at = sqlite3_column_int64(q, 0);
-    snprintf(rows[n].account, sizeof rows[n].account, "%s", sqlite3_column_text(q, 1));
-    rows[n].n = sqlite3_column_int64(q, 2);
-    n++;
-  }
-  sqlite3_finalize(q);
-  week_group *g = calloc(1, sizeof *g);
-  if (!g) die("out of memory");
-  for (size_t i = 0; i < n; i++) {
-    if (g->total && rows[i].at - g->hi > WEEK_DRIFT) {
-      week_settle(db, g);
-      memset(g, 0, sizeof *g);
-    }
-    if (!g->total) g->lo = rows[i].at;
-    g->hi = rows[i].at;
-    g->total += rows[i].n;
-    int k = 0;
-    while (k < g->k && strcmp(g->account[k], rows[i].account)) k++;
-    if (k == g->k && k < WEEK_ACCOUNTS) {
-      snprintf(g->account[k], sizeof g->account[k], "%s", rows[i].account);
-      g->k++;
-    }
-    if (k < g->k) g->n[k] += rows[i].n;
-  }
-  if (g->total) week_settle(db, g);
-  free(g);
-  free(rows);
-}
-
 /* ctx usage limits-in: the Claude Code status line's JSON on stdin; its plan readings and the
  * context in use go to ctx_limit, tied to the account of the config folder the session's
  * transcript is in. It runs on every refresh of the status line, so it opens no schema, creates
  * nothing, prints nothing and always exits 0, whatever it is given. The account is read from the
- * large .claude.json when that file has changed and a minute has passed since the last read, and
- * in any case every ten minutes, so a /login shows here within a minute. */
+ * large .claude.json at most every ten minutes, so a /login shows here within ten minutes. */
 static int usage_limits_in(void) {
   buf in = {0};
   char chunk[4096];
@@ -20545,14 +20371,10 @@ static int usage_limits_in(void) {
     if (sqlite3_step(c) == SQLITE_ROW) snprintf(cached, sizeof cached, "%s", sqlite3_column_text(c, 0));
   }
   sqlite3_finalize(c);
-  long long read_at = 0, seen_mtime = 0, mtime = 0;
+  long long read_at = 0;
   time_t now = now_time();
-  char jpath[4300];
-  struct stat js;
-  claude_json_path(config, jpath, sizeof jpath);
-  if (!stat(jpath, &js)) mtime = mtime_ns(&js);
-  int have = sscanf(cached, "%lld\t%199[^\t]\t%lld", &read_at, a.account, &seen_mtime) == 3, known = 1;
-  if (!(have && now - read_at >= 0 && now - read_at < 600 && (seen_mtime == mtime || now - read_at < 60))) { /* a login file written since is read again, once a minute at most */
+  int have = sscanf(cached, "%lld\t%199[^\t]", &read_at, a.account) == 2, known = 1;
+  if (!(have && now - read_at >= 0 && now - read_at < 600)) {
     char was[200];
     snprintf(was, sizeof was, "%s", have ? a.account : "");
     if (!claude_account(db, config, &a)) { /* unreadable now: the login cached before still holds, or none is known */
@@ -20561,7 +20383,7 @@ static int usage_limits_in(void) {
     }
     if (known) {
       char value[600];
-      snprintf(value, sizeof value, "%lld\t%s\t%lld", (long long)now, a.account, mtime);
+      snprintf(value, sizeof value, "%lld\t%s", (long long)now, a.account);
       if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO ctx_meta(key, value) VALUES (?1, ?2)", -1, &c, NULL) == SQLITE_OK) {
         sqlite3_bind_text(c, 1, key, -1, SQLITE_STATIC);
         sqlite3_bind_text(c, 2, value, -1, SQLITE_STATIC);
