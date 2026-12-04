@@ -1302,6 +1302,13 @@ pass, and so does a read whose output only counts or tests: piped into `wc`, or
 into `grep` with `-c`, `-q`, `-l` or `-L` (`env | grep -c KEY`, `grep -q KEY .env`).
 The body of a here-document is text, not commands, unless it is handed to a
 shell (`bash <<EOF`), so a script that mentions `cat .env` in a string passes.
+Quoted text is an argument, not shell, so `jq '.env | has("x")' settings.json`
+and `grep -rn ".env" src/` pass: the pattern, filter or script a command takes
+(the first word of `jq`, `yq`, `grep`, `rg`, `sed` and `awk` that is no option's,
+or the one `-e` gives) is no file. A path that names a secret file is still turned
+back, quoted or not (`jq . .env`, `cat ".env"`), and so is a `$( )` inside double
+quotes. Text handed to `sh`, `bash`, `eval`, `xargs`, `ssh` or an interpreter is
+scanned as written.
 It is a word match, not a parser, so it only stops plain reads.
 
 `ctx guard post` is a `PostToolUse` hook. It applies the archive's redaction rules
@@ -1368,7 +1375,7 @@ To go back to an older `ctx`:
 
 | Version | What it added | Taking it down |
 |---|---|---|
-| 22 | `ctx usage`: `ctx_usage` (spend per response), `ctx_usage_read` (how far each session record was read), `ctx_limit` (plan limit readings) | drops the three tables and the `ctx_meta` keys `account:*`, `plan-told:*` and `handoff_points` |
+| 22 | `ctx usage`: `ctx_usage` (spend per response), `ctx_usage_read` (how far each session record was read), `ctx_limit` (plan limit readings) | drops the three tables and the `ctx_meta` keys `account:*`, `plan-told:*`, `handoff_points` and `usage_waste*` |
 | 23 | `ctx_usage` keyed on the response alone, with `folder` and `purpose`; `ctx_account_seen` (the logins seen per Claude Code config folder); the handoff points | drops `ctx_account_seen` and `handoff_points`, puts back version 22's `ctx_usage`, empty, and clears `ctx_usage_read` |
 | 27 | invariants: `ctx_invariant` (the keys of the rules marked as invariants) and `ctx_invariant_served` (each time they were given out) | drops both tables and the `ctx_meta` key `invariants`; each invariant stays a rule of its project |
 | 28 | the review ledger: `ctx_review` (one row per review round), `ctx_review_finding` (one per finding line), `ctx_review_escape` (defects found after landing) and `ctx_review_read` (how far each transcript was read) | drops the four tables and the `ctx_meta` key `review`; the reports stay in their transcripts |
@@ -1498,7 +1505,8 @@ Problems come first, then what is watched, then an `ok` line for each of hooks, 
 scan that has neither, a `wake` line with the figures for `ctx ticket watch` once any ticket
 has been watched (see [Work with tickets](#work-with-tickets)), an `invariants` line once any
 invariant exists (see [Invariants](#invariants)), and a `review` line once the review ledger holds a
-report (see [Keep a ledger of reviews](#keep-a-ledger-of-reviews)). It exits 1 while any finding is open and 0 otherwise, and reads only the
+report (see [Keep a ledger of reviews](#keep-a-ledger-of-reviews)), and a `waste` line once the scan
+has worked out the week's rebuilds (see [Track spend per session](#track-spend-per-session)). It exits 1 while any finding is open and 0 otherwise, and reads only the
 archive's tables and the scan stamp.
 
 ctx tells you of open problems where you already look. At session start the context ctx adds
@@ -1604,14 +1612,61 @@ one, and `+` marks a row with some responses that had no price. `week%` is the p
 weekly limit the row used (below). `--by account` shows the provider, the plan and the login
 address; the address is shown nowhere else.
 
+**Waste.** `ctx usage waste` says how much of the spend went to three habits that cost more than
+they need to, each counted in full over the window, and the dollars of their union, since one
+response can be several:
+
+```sh
+ctx usage waste                       # the last 7 days, by project
+ctx usage waste --days 14 --by session
+ctx usage waste --hours 12
+```
+
+```
+Waste in the last 14 days, by project: $13,152.71 at API prices, 113005 responses.
+  rebuild                $3,538.36   26.9%   2166 responses  wrote 100K tokens or more to the cache 5 minutes or more after the session's last response
+  long-lived subagent    $4,669.67   35.5%  23427 responses  in a subagent that had 200 responses or more by the window's end
+  large context          $5,003.57   38.0%  21640 responses  with a context over 400K tokens
+  any of the three       $7,938.26   60.4%  37378 responses  counted once however many apply
+     waste of spend    rebuild       long      large      spend  project
+   3944.67   73.5%    1615.59    2963.05    2458.67    5366.64  pi-c
+```
+
+- A **rebuild** is a response that wrote 100,000 or more tokens to the cache (`write_5m` plus
+  `write_1h`) when its session's previous response was 5 minutes or more earlier, which is the
+  cache having run out. The previous response is the session's own, whenever it was, so the first
+  response in the window can be a rebuild; a session's first response never is.
+- A **long-lived subagent** response is any response in a subagent session (one with a parent)
+  that had 200 responses or more up to the window's end, counted over its whole life; each of them
+  reads its whole long context.
+- A **large context** response has a context over 400,000 tokens: input, both cache writes and the
+  cache read.
+
+The dollars are those of `ctx usage`: at the dated API prices, notional on a subscription, all
+harnesses, a response with no price counted as nothing. Times are compared as the ISO strings the
+archive keeps. `--by project` (the default) lists the projects with the most waste, `--by session`
+the sessions, each with its project, models and parent, so you can see which agent to fix; the
+share is of the row's own spend, and at most 20 rows show. `ctx doctor` has a `waste` line, the
+share of the last 7 days' spend that was rebuilds against a bar of 10%, `ok` under it and
+`checking` over it, never a problem:
+
+```
+checking  waste   rebuilds 36% of spend over 7 days (bar 10%)
+```
+
+The hourly scan works the figure out and keeps it, so doctor adds nothing to its time; the line
+is left out when the figure is over 2 days old or the window had no spend. `ctx usage waste --off`
+hides the line and stops the scan working the figure out; `ctx usage waste --on` brings it
+back. The report itself works either way.
+
 **Plan limits.** What runs out on a subscription is the plan's limits, so ctx keeps readings of
 them in `ctx_limit`. Codex writes them into its records. Claude Code gives them only to its status
 line, so the status line passes its JSON on to `ctx usage limits-in`, which records the five-hour
 and weekly readings and the share of the context window in use, tied to the account of the
 session's config folder. It prints nothing, creates nothing, always exits 0 (with no archive or
 no `HOME` too), makes its writes in one transaction, and keeps a reading only when it differs from
-the one before. It reads the login from `.claude.json` at most every ten minutes, so a new login
-shows there within ten minutes. A status line script that reads its JSON from standard input can
+the one before. It reads the login from `.claude.json` at most every ten minutes, and again as soon
+as that file has changed, so a new login shows at once. A status line script that reads its JSON from standard input can
 pass it on like this (bash):
 
 ```sh
@@ -1630,6 +1685,18 @@ sessions that made responses on that account since the rise before, in proportio
 responses cost at the dated prices (or their tokens, when none had a price); a rise with no
 responses behind it is left unattributed. The prices weigh sessions against each other; they are
 not shown as spend there.
+
+**Whose reading it is.** A config folder holds one login at a time, but a status line reports
+for its session, and a session started under the login before a `/login` goes on reporting that
+account's week for as long as it runs, up to hours. So the folder's login is not always the
+account a reading belongs to. A weekly limit resets at the same hour of the week every week, so
+the reset a weekly reading names, to the nearest hour, says whose it is: the account that holds at
+least 5 readings of that hour and three in four of them owns it, and a reading of that hour goes
+to the owner whoever is logged in. Two accounts that reset in the same hour of the week have no
+owner, and the folder's login stands. Each hourly scan also moves readings already stored under
+another account than their week's owner to the owner; one that would land on a reading the owner
+already has at that second is dropped. Context readings (the window 0 rows) carry no reset and
+are left as stored.
 
 **At session start**, the context ctx adds gains one line about the last 24 hours when it is worth
 saying: per subscription account, its provider and plan, the week's share used and when it resets,

@@ -3702,6 +3702,37 @@ done
 for c in 'cat .env.example' 'source .env && make' 'set -a; . ./.env; set +a; ./run' 'echo X=1 >> .env' 'ls -la .env' 'cat ~/.ssh/id_ed25519.pub' 'printenv HOME' 'env FOO=1 make' 'cat README.md' 'rm .env.bak' 'env | grep -c KEY' 'printenv | wc -l' 'env | grep -q AWS_' 'grep -q KEY .env' 'grep -lc KEY .env' 'cat .env | wc -l' 'env | FOO=1 grep --count KEY' 'python3 - <<EOF\nprint(cat .env)\nEOF' 'cat > notes.md <<END\ncat ~/.netrc\nEND\nls'; do
   [ -z "$(guard Bash "{\"command\":\"$c\"}")" ] || fail "a command that prints no secret passes: $c"
 done
+# Quoted text is an argument, not shell: a jq filter or a grep pattern that says .env or env, or has
+# a pipe or parentheses in it, reads no file. A path argument that names a secret file still does.
+gcmd() { guard Bash "{\"command\":$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1")}"; }
+while IFS= read -r c; do
+  [ -z "$(gcmd "$c")" ] || fail "a quoted .env or env that is no path passes: $c"
+done <<'EOF'
+jq 'has("env")' ~/.claude/settings.json
+jq '.env' ~/.claude/settings.json
+jq '.env | has("x")' ~/.claude/settings.json
+jq -r '.a, .env' f.json
+grep -rn ".env" src/
+rg '.env' docs
+echo "see (env)"
+grep -n -e '.env' README.md
+EOF
+while IFS= read -r c; do
+  gcmd "$c" | grep -q '"deny"' || fail "a secret file named as a path is still turned back: $c"
+done <<'EOF'
+jq . .env
+jq '.a' .env
+jq -f f.jq .env
+jq --arg k v '.a' .env
+jq '.a' "/w/app/.env"
+cat ".env"
+echo "$(cat .env)"
+grep -e KEY .env
+grep -C 3 KEY .env
+sed -n '/x/p' .env
+awk '{print}' .env
+awk -f p.awk .env
+EOF
 guard Read "{\"file_path\":\"$GP/.env\"}" | grep -q '"deny"' || fail "Read of .env is turned back"
 guard read '{"path":"deploy/.env.production"}' | grep -q '"deny"' || fail "pic's read of .env.production is turned back"
 [ -z "$(guard Read "{\"file_path\":\"$GP/.env.sample\"}")" ] || fail "Read of .env.sample passes"
@@ -5337,6 +5368,133 @@ OUT=$(SL 1 2 | env -u CTX_DB HOME="$T/nohome" "$CTX" usage limits-in 2>&1) || fa
 OUT=$(SL 1 2 | env -u CTX_DB -u HOME "$CTX" usage limits-in 2>&1) || fail "limits-in exits 0 with no HOME"
 [ -z "$OUT" ] || fail "limits-in is silent with no HOME: $OUT"
 
+# A reading belongs to the login of the session that sent it, and the folder holds only the
+# latest login: right after a /login, and for a session started under the one before, the folder's
+# login is the wrong one. The week a reading names (its reset, to the hour) says whose it is.
+export CTX_DB="$T/lwk/ctx.sqlite"
+mkdir -p "$T/lwk"
+"$CTX" init >/dev/null
+LC="$T/lwkcfg"
+mkdir -p "$LC/projects/-w-x"
+RA=$(ep 2026-12-09T03:00:00Z); RB=$(ep 2026-12-09T22:00:00Z)
+AA=anthropic:first@example.test; AB=anthropic:second@example.test
+login first@example.test
+for m in 00 01 02 03 04 05; do LI s1 $((10 + ${m#0})) $RA 2026-12-03T10:${m}:00Z; done
+[ "$(U "SELECT count(*) FROM ctx_limit WHERE account = '$AA' AND window = 10080")" = 6 ] || fail "the first login's six readings: $(U "SELECT account, used FROM ctx_limit")"
+login second@example.test # a /login in the same folder, a minute after the cache was filled
+LI s2 1 $RB 2026-12-03T10:06:00Z
+[ "$(U "SELECT account FROM ctx_limit WHERE resets_at = $RB")" = "$AB" ] || fail "the first reading after a /login is the new login's: $(U "SELECT account, at, resets_at FROM ctx_limit WHERE resets_at = $RB")"
+LI s1 16 $RA 2026-12-03T10:07:00Z # the session that started under the first login goes on
+for m in 08 09 10 11 12 13 14; do LI s2 $((${m#0} - 6)) $RB 2026-12-03T10:${m}:00Z; done
+LI s1 17 $RA 2026-12-03T10:30:00Z # the cache is old by now
+[ "$(U "SELECT account, count(*) FROM ctx_limit WHERE resets_at = $RA GROUP BY account")" = "$AA 8" ] || fail "a session started under the first login keeps it: $(U "SELECT account, used, at FROM ctx_limit WHERE resets_at = $RA")"
+[ "$(U "SELECT account, count(*) FROM ctx_limit WHERE resets_at = $RB GROUP BY account")" = "$AB 8" ] || fail "and the second login's week is its own: $(U "SELECT account, used, at FROM ctx_limit WHERE resets_at = $RB")"
+# readings already stored under the wrong login are put right from the week they name; one that
+# would land on a reading the right account has at that second is dropped
+U "INSERT INTO ctx_limit(account, window, at, used, resets_at, session, source) VALUES ('$AA', 10080, '2026-12-03T10:06:30Z', 1.0, $RB, NULL, 'statusline'), ('$AA', 10080, '2026-12-03T10:08:00Z', 9.0, $RB, NULL, 'statusline'), ('$AB', 10080, '2026-12-03T10:07:30Z', 17.0, $RA, NULL, 'statusline'), ('$AA', 0, '2026-12-03T10:06:40Z', 40.0, NULL, 's2', 'statusline')" >/dev/null
+CLAUDE_CONFIG_DIR="$LC" CODEX_HOME="$T/none" CTX_NOW=2026-12-03T11:00:00Z "$CTX" usage collect >/dev/null
+[ "$(U "SELECT account, count(*) FROM ctx_limit WHERE window = 10080 GROUP BY account, resets_at")" = "$AA 9
+$AB 9" ] || fail "stored readings go to the login whose week they name: $(U "SELECT account, resets_at, count(*) FROM ctx_limit WHERE window = 10080 GROUP BY 1, 2")"
+[ "$(U "SELECT account FROM ctx_limit WHERE window = 0")" = "$AA" ] || fail "a context reading is left alone"
+
+
+# ctx usage waste: spend lost to three habits, each counted in full, and their union, over a window.
+# The clock is 2026-12-03 22:00 UTC, so seven days back is 2026-11-26 22:00, a time of day that a
+# date-only or space-separated comparison would get wrong.
+export CTX_DB="$T/waste/ctx.sqlite"
+mkdir -p "$T/waste"
+"$CTX" init >/dev/null
+python3 - "$CTX_DB" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+n = [0]
+def row(session, at, dollars, project, parent=None, model="claude-opus-5-5", inp=0, w5=0, w1=0, rd=0):
+    n[0] += 1
+    db.execute("INSERT INTO ctx_usage(harness, session, parent, msg, project, account, model, at, input, write_5m, write_1h, cache_read, output, dollars)"
+               " VALUES ('claude', ?, ?, ?, ?, 'anthropic:w@example.test', ?, ?, ?, ?, ?, ?, 10, ?)",
+               (session, parent, "m%d" % n[0], project, model, at, inp, w5, w1, rd, dollars))
+# rebuilds: 100K written to the cache, 5 minutes or more after the session's previous response
+row("M1", "2026-12-01T10:00:00Z", 1, "alpha", w5=150000)            # the first response is never a rebuild
+row("M1", "2026-12-01T10:04:59Z", 2, "alpha", w5=120000)            # 4 min 59 s after it
+row("M1", "2026-12-01T10:10:00Z", 4, "alpha", w5=60000, w1=40000)   # 5 min 1 s, 100000 across both tiers: a rebuild
+row("M1", "2026-12-01T10:15:00Z", 8, "alpha", w1=100000)            # exactly 5 minutes: a rebuild
+row("M1", "2026-12-01T10:30:00Z", 16, "alpha", w5=99999)            # one token short
+row("M2", "2026-11-20T10:00:00Z", 1000, "alpha")                    # before the window, so not in it; but it is the previous response
+row("M2", "2026-12-02T09:00:00Z", 32, "alpha", w5=200000)           # first in the window, a rebuild
+# large context: over 400000 tokens
+row("M3", "2026-12-02T10:00:00Z", 64, "beta", inp=100000, rd=300001)
+row("M3", "2026-12-02T10:01:00Z", 128, "beta", inp=100000, rd=300000)  # exactly 400000: not over
+# rebuild and large at once
+row("M4", "2026-12-02T12:00:00Z", 0.5, "gamma", inp=1)
+row("M4", "2026-12-02T12:10:00Z", 256, "gamma", w5=450000)
+# subagents: 200 responses up to the end of the window make one long-lived; 199 do not; a main session never is
+for i in range(200):
+    row("agent-a2", "2026-12-02T%02d:%02d:00Z" % (11 + i // 60, i % 60), 0.5, "beta", parent="M3", model="claude-haiku-5-5", inp=10)
+for i in range(199):
+    row("agent-a1", "2026-12-02T%02d:%02d:30Z" % (11 + i // 60, i % 60), 0.25, "beta", parent="M3", model="claude-haiku-5-5", inp=10)
+row("agent-a1", "2026-12-03T22:00:01Z", 50, "beta", parent="M3", model="claude-haiku-5-5", inp=10)  # after the window's end: not counted
+for i in range(250):
+    row("M5", "2026-12-02T%02d:%02d:45Z" % (13 + i // 60, i % 60), 0.1, "gamma", inp=10)
+# the window's edges: its first second is in, the one before is out, and so is a morning of that day
+row("Z1", "2026-11-26T22:00:00Z", 2, "alpha", inp=10)
+row("Z0", "2026-11-26T21:59:59Z", 4096, "delta", inp=10)
+row("Z2", "2026-11-26T10:00:00Z", 8192, "delta", inp=10)
+db.commit()
+PY
+# total 688.25: rebuild 300 (4, 8, 32, 256), long-lived 100, large 320 (64, 256), the union 464
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" usage waste > "$T/waste.out" || fail "usage waste runs"
+head -1 "$T/waste.out" | grep -q '^Waste in the last 7 days, by project: \$688.25 at API prices, 6[0-9][0-9] responses\.$' || fail "waste's first line: $(head -1 "$T/waste.out")"
+awk '$1 == "rebuild" && $2 == "$300.00" && $3 == "43.6%" && $4 == 4 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "rebuild: $(cat "$T/waste.out")"
+awk '$1 == "long-lived" && $2 == "subagent" && $3 == "$100.00" && $4 == "14.5%" && $5 == 200 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "long-lived subagent: $(cat "$T/waste.out")"
+awk '$1 == "large" && $2 == "context" && $3 == "$320.00" && $4 == "46.5%" && $5 == 2 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "large context: $(cat "$T/waste.out")"
+awk '$1 == "any" && $2 == "of" && $3 == "the" && $4 == "three" && $5 == "$464.00" && $6 == "67.4%" && $7 == 205 { ok = 1 } END { exit !ok }' "$T/waste.out" || fail "the union counts the overlap once: $(cat "$T/waste.out")"
+# by project, the worst first: the share is of the project's own spend
+awk '$NF == "gamma" && $1 == "256.00" && $2 == "90.9%" && $3 == "256.00" && $4 == "0.00" && $5 == "256.00" && $6 == "281.50" { a = 1 }
+     $NF == "beta" && $1 == "164.00" && $2 == "48.0%" && $3 == "0.00" && $4 == "100.00" && $5 == "64.00" && $6 == "341.75" { b = 1 }
+     $NF == "alpha" && $1 == "44.00" && $2 == "67.7%" && $3 == "44.00" && $6 == "65.00" { c = 1 }
+     $NF == "delta" { d = 1 }
+     END { exit !(a && b && c && !d) }' "$T/waste.out" || fail "waste by project: $(cat "$T/waste.out")"
+[ "$(awk '$NF == "gamma" || $NF == "beta" || $NF == "alpha" { printf "%s ", $NF }' "$T/waste.out")" = "gamma beta alpha " ] || fail "worst project first: $(cat "$T/waste.out")"
+# by session: which agent to fix, with its project, model and parent
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" usage waste --by session > "$T/waste-s.out" || fail "usage waste --by session runs"
+grep -q '^Waste in the last 7 days, by session: ' "$T/waste-s.out" || fail "by session's first line: $(head -1 "$T/waste-s.out")"
+awk '$(NF-3) == "agent-a2" && $(NF-2) == "beta" && $(NF-1) == "claude-haiku-5-5" && $NF == "M3" && $1 == "100.00" && $2 == "100.0%" && $4 == "100.00" { a = 1 }
+     $(NF-3) == "M4" && $(NF-2) == "gamma" && $(NF-1) == "claude-opus-5-5" && $NF == "-" && $1 == "256.00" { b = 1 }
+     $(NF-3) == "agent-a1" { c = 1 }
+     END { exit !(a && b && !c) }' "$T/waste-s.out" || fail "waste by session: $(cat "$T/waste-s.out")"
+[ "$(awk '$(NF-3) == "M4" || $(NF-3) == "agent-a2" || $(NF-3) == "M3" || $(NF-3) == "M2" || $(NF-3) == "M1" { printf "%s ", $(NF-3) }' "$T/waste-s.out")" = "M4 agent-a2 M3 M2 M1 " ] || fail "worst session first: $(cat "$T/waste-s.out")"
+# the window: hours or days, and a shorter one leaves the rest out
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" usage waste --days 7 | cmp -s - "$T/waste.out" || fail "--days 7 is the default"
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" usage waste --hours 24 | grep -q '^Waste in the last 24 hours, by project: \$0.00 at API prices, 0 responses\.$' || fail "an empty window says so: $(CTX_NOW=2026-12-03T22:00:00Z "$CTX" usage waste --hours 24)"
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" usage waste --days 2 | head -1 | grep -q 'in the last 2 days' || fail "--days N"
+if "$CTX" usage waste --by colour 2>/dev/null; then fail "an unknown --by is refused"; fi
+if "$CTX" usage waste --by model 2>/dev/null; then fail "waste is by project or session"; fi
+# doctor: the share of spend rebuilds took over 7 days, against a bar of 10%, as the hourly scan last worked it out
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" doctor | grep -q ' waste ' && fail "doctor says nothing of waste before a scan has worked it out"
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" usage collect >/dev/null
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" doctor > "$T/waste.doc" || true
+grep -Eq '^checking +waste +rebuilds 44% of spend over 7 days \(bar 10%\)$' "$T/waste.doc" || fail "doctor's waste line: $(cat "$T/waste.doc")"
+"$CTX" usage waste --off | grep -q 'off' || fail "waste --off says so"
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" doctor | grep -q ' waste ' && fail "the switch hides doctor's waste line"
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" usage waste | cmp -s - "$T/waste.out" || fail "the report is there with the line off"
+"$CTX" usage waste --on | grep -q ' on' || fail "waste --on says so"
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" doctor | grep -Eq '^checking +waste +rebuilds 44% ' || fail "the line is back"
+"$CTX" usage waste --off >/dev/null
+CTX_NOW=2026-12-05T23:00:00Z "$CTX" usage collect >/dev/null
+"$CTX" usage waste --on >/dev/null
+CTX_NOW=2026-12-05T23:00:00Z "$CTX" doctor | grep -q " waste " && fail "a scan with the line off works nothing out"
+# a share under the bar is ok, and a window with no spend says nothing
+python3 - "$CTX_DB" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("INSERT INTO ctx_usage(harness, session, msg, project, model, at, input, write_5m, write_1h, cache_read, output, dollars) VALUES ('claude', 'Big', 'mbig', 'eps', 'claude-opus-5-5', '2026-12-03T20:00:00Z', 1, 0, 0, 0, 1, 10000)")
+db.commit()
+PY
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" usage collect >/dev/null
+CTX_NOW=2026-12-03T22:00:00Z "$CTX" doctor | grep -Eq '^ok +waste +rebuilds 3% of spend over 7 days \(bar 10%\)$' || fail "under the bar is ok: $(CTX_NOW=2026-12-03T22:00:00Z "$CTX" doctor | grep waste)"
+CTX_NOW=2027-06-01T00:00:00Z "$CTX" doctor | grep -q ' waste ' && fail "a figure from months ago is not said"
+CTX_NOW=2027-06-01T00:00:00Z "$CTX" usage collect >/dev/null
+CTX_NOW=2027-06-01T00:00:00Z "$CTX" doctor | grep -q ' waste ' && fail "no spend in the window, no line"
 
 # The handoff point, per model, from the archive's own history: past it, handing off has cost
 # less than going on, or sessions met more trouble. None until there is enough history.

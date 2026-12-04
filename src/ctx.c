@@ -1322,6 +1322,9 @@ static void usage_after_archive(sqlite3 *db, const char *path);
 #define REVIEW_SCAN_MS (60 * 1000) /* the review ledger's share, likewise */
 
 static void usage_scan(sqlite3 *db, int say, long budget_ms);
+static void limits_repair(sqlite3 *db);
+static void doctor_waste(sqlite3 *db, time_t now);
+static void waste_note(sqlite3 *db);
 static void review_scan(sqlite3 *db, long budget_ms);
 static void handoff_compute_daily(sqlite3 *db);
 static char *handoff_warn(sqlite3 *db, const char *session, const char *transcript, buf *note);
@@ -3567,6 +3570,7 @@ static int cmd_doctor(void) {
   doctor_wake(db, now);
   doctor_invariants(db, now);
   doctor_review(db, now);
+  doctor_waste(db, now);
   sqlite3_close(db);
   if (!open) puts("No problems.");
   else printf("%ld problem%s.\n", open, open == 1 ? "" : "s");
@@ -9221,6 +9225,94 @@ static void heredoc_blank(char *s) {
   }
 }
 
+/* Quoted text is an argument, not shell: a jq filter or a grep pattern may hold ; & | ( ) or .env
+ * or env, and none of it reads a file. This hides those characters inside quotes, so the segment
+ * and word splits that follow see the quoted text as part of one word. Text a shell or an
+ * interpreter runs stays as it was: a double-quoted $( ) or backticks, and anything after sh,
+ * bash, eval, xargs, ssh or an interpreter. */
+static void mask_quoted(char *s) {
+  static const char special[] = ";&|()\n \t'\"`";
+  static const char *const runs[] = {"sh", "bash", "zsh", "dash", "ksh", "eval", "xargs", "ssh", "su", "watch", "python", "python3", "node", "ruby", "perl", NULL};
+  char *seg = s;
+  for (char *c = s; *c; c++) {
+    if (*c == '\\' && c[1]) { c++; continue; }
+    if (*c != '\'' && *c != '"') {
+      if (strchr(";&|()\n", *c)) seg = c + 1;
+      continue;
+    }
+    char q = *c, *e = c + 1;
+    while (*e && *e != q) e += q == '"' && *e == '\\' && e[1] ? 2 : 1;
+    if (!*e) break; /* unclosed: left as it is */
+    int live = 0;
+    if (q == '"')
+      for (char *t = c + 1; t < e && !live; t++) live = *t == '`' || (*t == '$' && t[1] == '(');
+    for (char *w = seg; w < c && !live;) { /* a word of this command before the quote */
+      while (w < c && (*w == ' ' || *w == '\t')) w++;
+      char *we = w;
+      while (we < c && *we != ' ' && *we != '\t') we++;
+      if (we > w) {
+        char word[32];
+        const char *b = w;
+        for (const char *x = w; x < we; x++) if (*x == '/') b = x + 1;
+        snprintf(word, sizeof word, "%.*s", (int)(we - b), b);
+        for (int r = 0; runs[r]; r++) live |= !strcmp(word, runs[r]);
+      }
+      w = we;
+    }
+    if (!live)
+      for (char *t = c + 1; t < e; t++) {
+        const char *at = *t ? strchr(special, *t) : NULL;
+        if (at) *t = (char)(0x14 + (at - special));
+      }
+    c = e;
+  }
+}
+
+/* Marks the words of a command that are a pattern, filter or script, which are text and no file:
+ * the first that is no option's, and what -e or --expression gives. */
+static void text_words(char **words, int i, int nw, char *text) {
+  static const struct { const char *name; int n; } longs[] = {{"--arg", 2}, {"--argjson", 2}, {"--slurpfile", 1}, {"--rawfile", 1}, {"--indent", 1},
+                                                              {"--max-count", 1}, {"--context", 1}, {"--after-context", 1}, {"--before-context", 1},
+                                                              {"--include", 1}, {"--exclude", 1}, {"--exclude-dir", 1}, {"--glob", 1}, {"--type", 1}, {NULL, 0}};
+  const char *verb = strrchr(words[i], '/') ? strrchr(words[i], '/') + 1 : words[i];
+  const char *takes, *gives; /* option letters that take the next word; that give the pattern or script themselves */
+  if (!strcmp(verb, "jq") || !strcmp(verb, "yq")) takes = "L", gives = "f";
+  else if (!strcmp(verb, "grep") || !strcmp(verb, "egrep") || !strcmp(verb, "fgrep") || !strcmp(verb, "rg") || !strcmp(verb, "ag"))
+    takes = "ABCmdDgtTj", gives = "ef";
+  else if (!strcmp(verb, "sed")) takes = "", gives = "ef";
+  else if (!strcmp(verb, "awk") || !strcmp(verb, "gawk") || !strcmp(verb, "mawk")) takes = "Fv", gives = "f";
+  else return;
+  int given = 0; /* an option gave it: no word of its own */
+  for (int k = i + 1; k < nw; k++) {
+    const char *w = words[k];
+    if (!strcmp(w, "--")) {
+      if (!given && k + 1 < nw) text[k + 1] = 1;
+      return;
+    }
+    if (w[0] != '-' || !w[1]) {
+      if (!given) text[k] = 1;
+      return;
+    }
+    if (w[1] == '-') {
+      if (!strncmp(w, "--regexp", 8) || !strncmp(w, "--expression", 12)) {
+        given = 1;
+        if (!strchr(w, '=') && k + 1 < nw) text[++k] = 1;
+      } else if (!strncmp(w, "--file", 6) || !strncmp(w, "--from-file", 11)) given = 1;
+      for (int l = 0; longs[l].name; l++)
+        if (!strcmp(w, longs[l].name)) { k += longs[l].n; break; }
+      continue;
+    }
+    for (const char *f = w + 1; *f; f++) {
+      if (strchr(gives, *f)) {
+        given = 1;
+        if (*f == 'e' && !f[1] && k + 1 < nw) text[++k] = 1;
+        break;
+      }
+      if (strchr(takes, *f)) { if (!f[1]) k++; break; }
+    }
+  }
+}
+
 static char *secret_read(const char *cmd) {
   static const char *const readers[] = {"cat", "less", "more", "head", "tail", "bat", "grep", "egrep", "fgrep", "rg", "ag", "awk",
                                         "sed", "xxd", "od", "hexdump", "strings", "base64", "cut", "sort", "uniq", "nl", "tac",
@@ -9228,6 +9320,7 @@ static char *secret_read(const char *cmd) {
   static const char *const prefixes[] = {"sudo", "command", "exec", "time", "nohup", NULL};
   char *copy = dup_text((const unsigned char *)cmd), *found = NULL;
   heredoc_blank(copy);
+  mask_quoted(copy);
   for (char *c = copy; *c; c++) /* segments end at ; & | ( ) and newlines; quotes are dropped */
     if (*c == '\'' || *c == '"' || *c == '`') *c = ' ';
   int piped = 0; /* this segment's output goes into a quiet reader */
@@ -9265,6 +9358,8 @@ static char *secret_read(const char *cmd) {
     int reads = 0;
     for (int r = 0; readers[r]; r++)
       if (!strcmp(verb, readers[r])) reads = 1;
+    char text[256] = {0}; /* a pattern, filter or script is no path */
+    if (reads) text_words(words, i, nw, text);
     for (int k = i; k < nw && !found; k++) {
       const char *w = words[k];
       if (w[0] == '>' || (isdigit((unsigned char)w[0]) && w[1] == '>')) { /* a file written to is not read */
@@ -9276,7 +9371,7 @@ static char *secret_read(const char *cmd) {
         if (secret_file(f)) found = dup_text((const unsigned char *)f);
         continue;
       }
-      if (reads && k > i && secret_file(w)) found = dup_text((const unsigned char *)w);
+      if (reads && k > i && !text[k] && secret_file(w)) found = dup_text((const unsigned char *)w);
     }
   }
   free(copy);
@@ -18166,23 +18261,25 @@ typedef struct {
  * file is large and read once a call; only its oauthAccount object is parsed. Returns 0 when the
  * file exists but cannot be read as JSON (Claude Code mid-write, or a corrupt copy): that says
  * nothing about who is logged in. A missing file, or one with no oauthAccount, is an API key. */
+static void claude_json_path(const char *config, char *path, size_t cap) {
+  struct stat st;
+  const char *home = getenv("HOME");
+  char dflt[4300];
+  snprintf(path, cap, "%s/.claude.json", config);
+  if (home && stat(path, &st)) {
+    snprintf(dflt, sizeof dflt, "%s/.claude", home);
+    if (!strcmp(dflt, config)) snprintf(path, cap, "%s/.claude.json", home);
+  }
+}
+
 static int claude_account(sqlite3 *db, const char *config, usage_account *a) {
   memset(a, 0, sizeof *a);
   snprintf(a->account, sizeof a->account, "anthropic:api-key");
   snprintf(a->plan, sizeof a->plan, "api-key");
   char path[4300];
   size_t len = 0;
-  snprintf(path, sizeof path, "%s/.claude.json", config);
+  claude_json_path(config, path, sizeof path);
   char *text = slurp(path, &len);
-  const char *home = getenv("HOME");
-  char dflt[4300];
-  if (!text && home) {
-    snprintf(dflt, sizeof dflt, "%s/.claude", home);
-    if (!strcmp(dflt, config)) {
-      snprintf(path, sizeof path, "%s/.claude.json", home);
-      text = slurp(path, &len);
-    }
-  }
   if (!text) return 1;
   sqlite3_stmt *q = NULL;
   int ok = 0;
@@ -19067,6 +19164,8 @@ static void usage_scan(sqlite3 *db, int say, long budget_ms) {
   }
   usage_collect(db, &u);
   usage_finish(&u);
+  limits_repair(db);
+  waste_note(db);
   if (say) printf("%ld responses (%ld with no price line) and %ld limit readings taken in%s\n", u.rows, u.unpriced, u.readings,
                   u.stopped ? "; out of time, the rest at the next collection" : "");
   if (say && u.unread) printf("%ld pic responses left out: their usage is in a shape ctx does not read\n", u.unread);
@@ -20282,6 +20381,49 @@ static void usage_brief(sqlite3 *db, buf *out) {
   free(line.p);
 }
 
+/* Which account a week belongs to. A weekly limit resets at the same hour of the week
+ * every week, per account, so the reset a reading names (to the nearest hour: resets jitter by
+ * seconds) says whose it is, where the config folder's login does not: a session started under
+ * the login before a /login goes on reporting that account's week. The owner is the account that
+ * holds at least 5 readings of that hour and three in four of them; two accounts that reset in the
+ * same hour of the week have no owner, and the folder's login stands. */
+#define WEEK_HOUR "((resets_at + 1800) / 3600) % 168"
+#define WEEK_MISPLACED " WHERE window = 10080 AND source = 'statusline' AND account LIKE 'anthropic:%' AND resets_at IS NOT NULL AND " WEEK_HOUR " = ?1 AND account <> ?2"
+#define WEEK_READINGS " FROM ctx_limit WHERE window = 10080 AND source = 'statusline' AND account LIKE 'anthropic:%' AND resets_at IS NOT NULL AND " WEEK_HOUR " = ?1"
+
+static int week_owner(sqlite3 *db, long long hour, char *out, size_t cap) {
+  sqlite3_stmt *q = db_prepare(db, "SELECT account FROM (SELECT account, count(*) n" WEEK_READINGS " GROUP BY account)"
+                                   " WHERE n >= 5 AND n * 4 >= 3 * (SELECT count(*)" WEEK_READINGS ") ORDER BY n DESC LIMIT 1");
+  sqlite3_bind_int64(q, 1, hour);
+  int found = sqlite3_step(q) == SQLITE_ROW;
+  if (found) snprintf(out, cap, "%s", sqlite3_column_text(q, 0));
+  sqlite3_finalize(q);
+  return found;
+}
+
+/* Puts readings stored under another account than the one whose week they name where they belong.
+ * One that would land on a reading the owner has at that second is dropped: the owner's stands. */
+static void limits_repair(sqlite3 *db) {
+  sqlite3_stmt *hours = db_prepare(db, "SELECT DISTINCT " WEEK_HOUR " FROM ctx_limit WHERE window = 10080 AND source = 'statusline'"
+                                       " AND account LIKE 'anthropic:%' AND resets_at IS NOT NULL");
+  long long h[168];
+  int n = 0;
+  while (n < 168 && sqlite3_step(hours) == SQLITE_ROW) h[n++] = sqlite3_column_int64(hours, 0);
+  sqlite3_finalize(hours);
+  for (int i = 0; i < n; i++) {
+    char owner[200];
+    if (!week_owner(db, h[i], owner, sizeof owner)) continue;
+    static const char *const ops[] = {"UPDATE OR IGNORE ctx_limit SET account = ?2" WEEK_MISPLACED, "DELETE FROM ctx_limit" WEEK_MISPLACED};
+    for (int k = 0; k < 2; k++) {
+      sqlite3_stmt *q = db_prepare(db, ops[k]);
+      sqlite3_bind_int64(q, 1, h[i]);
+      sqlite3_bind_text(q, 2, owner, -1, SQLITE_STATIC);
+      sqlite3_step(q);
+      sqlite3_finalize(q);
+    }
+  }
+}
+
 /* ctx usage limits-in: the Claude Code status line's JSON on stdin; its plan readings and the
  * context in use go to ctx_limit, tied to the account of the config folder the session's
  * transcript is in. It runs on every refresh of the status line, so it opens no schema, creates
@@ -20366,10 +20508,14 @@ static int usage_limits_in(void) {
     if (sqlite3_step(c) == SQLITE_ROW) snprintf(cached, sizeof cached, "%s", sqlite3_column_text(c, 0));
   }
   sqlite3_finalize(c);
-  long long read_at = 0;
+  long long read_at = 0, seen_mtime = 0, mtime = 0;
   time_t now = now_time();
-  int have = sscanf(cached, "%lld\t%199[^\t]", &read_at, a.account) == 2, known = 1;
-  if (!(have && now - read_at >= 0 && now - read_at < 600)) {
+  char jpath[4300];
+  struct stat js;
+  claude_json_path(config, jpath, sizeof jpath);
+  if (!stat(jpath, &js)) mtime = mtime_ns(&js);
+  int have = sscanf(cached, "%lld\t%199[^\t]\t%lld", &read_at, a.account, &seen_mtime) == 3, known = 1;
+  if (!(have && now - read_at >= 0 && now - read_at < 600 && seen_mtime == mtime)) { /* a login file written since is read again */
     char was[200];
     snprintf(was, sizeof was, "%s", have ? a.account : "");
     if (!claude_account(db, config, &a)) { /* unreadable now: the login cached before still holds, or none is known */
@@ -20378,7 +20524,7 @@ static int usage_limits_in(void) {
     }
     if (known) {
       char value[600];
-      snprintf(value, sizeof value, "%lld\t%s", (long long)now, a.account);
+      snprintf(value, sizeof value, "%lld\t%s\t%lld", (long long)now, a.account, mtime);
       if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO ctx_meta(key, value) VALUES (?1, ?2)", -1, &c, NULL) == SQLITE_OK) {
         sqlite3_bind_text(c, 1, key, -1, SQLITE_STATIC);
         sqlite3_bind_text(c, 2, value, -1, SQLITE_STATIC);
@@ -20397,7 +20543,9 @@ static int usage_limits_in(void) {
     static const int windows[3] = {300, 10080, 0};
     for (int w = 0; w < 3; w++) {
       if (!have_used[w]) continue;
-      sqlite3_bind_text(ins, 1, a.account, -1, SQLITE_STATIC);
+      char owner[200];
+      int owned = w == 1 && resets[w] >= 0 && week_owner(db, ((resets[w] + 1800) / 3600) % 168, owner, sizeof owner);
+      sqlite3_bind_text(ins, 1, owned ? owner : a.account, -1, SQLITE_STATIC);
       sqlite3_bind_int(ins, 2, windows[w]);
       sqlite3_bind_text(ins, 3, at, -1, SQLITE_STATIC);
       sqlite3_bind_double(ins, 4, used[w]);
@@ -20554,6 +20702,196 @@ static int usage_report(int argc, char **argv) {
   free(week.p);
   sqlite3_close(db);
   return 0;
+}
+
+/* ctx usage waste: spend lost to three habits, each counted in full over a window, and their union,
+ * since one response can be several. A rebuild: a response that wrote WASTE_REBUILD_TOKENS or more
+ * tokens to the cache when its session's previous response was WASTE_REBUILD_IDLE seconds or more
+ * earlier, which is the cache having run out; a session's first response is not one. A long-lived
+ * subagent: a response in a subagent session that had WASTE_LONG_RESPONSES responses or more up to
+ * the window's end, every response of it, since each reads the whole of its long context. A large
+ * context: a response whose context, its input and both cache writes and the cache read, is over
+ * WASTE_LARGE_CONTEXT tokens. The figures are dollars at API prices, as ctx usage shows them.
+ * Times are compared as the strings ctx stores, ISO with T and Z, which sort as time does. */
+#define WASTE_STR_(x) #x
+#define STR(x) WASTE_STR_(x)
+#define WASTE_REBUILD_TOKENS 100000
+#define WASTE_REBUILD_IDLE 300
+#define WASTE_LONG_RESPONSES 200
+#define WASTE_LARGE_CONTEXT 400000
+#define WASTE_BAR_PERCENT 10
+#define WASTE_ROWS 20
+#define WASTE_OFF " EXISTS (SELECT 1 FROM ctx_meta WHERE key = 'usage_waste' AND value = 'off')"
+
+/* The window's responses, and the ids of those that are rebuilds: found among the sessions that wrote
+ * that much at all, with the response before each, which may be older than the window. */
+#define WASTE_WINDOW                                                                                                                                  \
+  "w AS MATERIALIZED (SELECT id, session, parent, project, model, at, coalesce(dollars, 0) AS d, dollars IS NULL AS np, write_5m + write_1h AS wr,"       \
+  " input + write_5m + write_1h + cache_read AS sz FROM ctx_usage WHERE at >= ?1 AND at <= ?2),"                                                      \
+  " rbs AS MATERIALIZED (SELECT id FROM (SELECT id, at, write_5m + write_1h AS wr, lag(at) OVER (PARTITION BY session ORDER BY at, id) AS prev"      \
+  "  FROM ctx_usage WHERE at <= ?2 AND session IN (SELECT session FROM w WHERE wr >= " STR(WASTE_REBUILD_TOKENS) "))"                                 \
+  " WHERE at >= ?1 AND wr >= " STR(WASTE_REBUILD_TOKENS) " AND prev IS NOT NULL"                                                                      \
+  "  AND unixepoch(at, 'subsec') - unixepoch(prev, 'subsec') >= " STR(WASTE_REBUILD_IDLE) ")"
+
+typedef struct {
+  double spend, dollars[4]; /* rebuild, long-lived, large, any */
+  long responses, count[4], unpriced;
+} waste_sum;
+
+/* The rebuilds' dollars and all dollars in a window, the part of the report that doctor shows. */
+static int waste_rebuilds(sqlite3 *db, time_t now, long days, double *spend, double *rebuild) {
+  char since[32], until[32];
+  iso_time(now - (time_t)days * 86400, since);
+  iso_time(now, until);
+  sqlite3_stmt *q = NULL;
+  if (sqlite3_prepare_v2(db, "WITH " WASTE_WINDOW " SELECT coalesce(sum(w.d), 0), coalesce(sum(CASE WHEN w.id IN (SELECT id FROM rbs) THEN w.d ELSE 0 END), 0) FROM w",
+                         -1, &q, NULL) != SQLITE_OK) {
+    sqlite3_finalize(q);
+    return 0;
+  }
+  sqlite3_bind_text(q, 1, since, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 2, until, -1, SQLITE_STATIC);
+  int ok = sqlite3_step(q) == SQLITE_ROW;
+  if (ok) {
+    *spend = sqlite3_column_double(q, 0);
+    *rebuild = sqlite3_column_double(q, 1);
+  }
+  sqlite3_finalize(q);
+  return ok;
+}
+
+static void waste_money(double v, char *out, size_t cap) {
+  char digits[40];
+  snprintf(digits, sizeof digits, "%.2f", v);
+  size_t whole = strcspn(digits, "."), n = 0;
+  for (size_t i = 0; i < whole && n + 2 < cap; i++) {
+    if (i && (whole - i) % 3 == 0) out[n++] = ',';
+    out[n++] = digits[i];
+  }
+  snprintf(out + n, cap - n, "%s", digits + whole);
+}
+
+static int usage_waste(int argc, char **argv) {
+  long hours = 7 * 24;
+  int days = 1, sessions = 0, sw = 0;
+  for (int i = 0; i < argc; i++) {
+    if (!strcmp(argv[i], "--hours") && i + 1 < argc && atol(argv[i + 1]) > 0) hours = atol(argv[++i]), days = 0;
+    else if (!strcmp(argv[i], "--days") && i + 1 < argc && atol(argv[i + 1]) > 0) hours = atol(argv[++i]) * 24, days = 1;
+    else if (!strcmp(argv[i], "--by") && i + 1 < argc && (!strcmp(argv[i + 1], "project") || !strcmp(argv[i + 1], "session"))) sessions = !strcmp(argv[++i], "session");
+    else if (argc == 1 && !strcmp(argv[i], "--off")) sw = 1;
+    else if (argc == 1 && !strcmp(argv[i], "--on")) sw = 2;
+    else die("usage: ctx usage waste [--hours N | --days N] [--by project|session] | --off | --on");
+  }
+  sqlite3 *db = ctx_open();
+  if (sw) {
+    db_exec(db, sw == 1 ? "INSERT OR REPLACE INTO ctx_meta(key, value) VALUES ('usage_waste', 'off')" : "DELETE FROM ctx_meta WHERE key = 'usage_waste'");
+    puts(sw == 1 ? "usage waste is off: ctx doctor no longer shows its line; ctx usage waste still reports. ctx usage waste --on turns the line back on"
+                 : "usage waste is on: ctx doctor shows its line");
+    sqlite3_close(db);
+    return 0;
+  }
+  fold_cache fcache = {0};
+  sqlite3_create_function(db, "ctx_project_fold", 1, SQLITE_UTF8, &fcache, sql_project_fold, NULL, NULL);
+  char since[32], until[32];
+  iso_time(now_time() - (time_t)hours * 3600, since);
+  iso_time(now_time(), until);
+  /* every response of a session that is a subagent's and is long: the sessions are found first, and only among those in the window */
+  sqlite3_stmt *q = db_prepare(db,
+      "WITH " WASTE_WINDOW ", longs AS MATERIALIZED (SELECT session FROM ctx_usage WHERE at <= ?2 AND session IN"
+      "  (SELECT session FROM w WHERE parent IS NOT NULL AND parent <> '') GROUP BY session HAVING count(*) >= " STR(WASTE_LONG_RESPONSES) "),"
+      " f AS MATERIALIZED (SELECT w.*, w.id IN (SELECT id FROM rbs) AS rb, w.parent IS NOT NULL AND w.parent <> '' AND w.session IN (SELECT session FROM longs) AS ll,"
+      "  w.sz > " STR(WASTE_LARGE_CONTEXT) " AS lg FROM w)"
+      " SELECT CASE WHEN ?3 THEN session ELSE ctx_project_fold(coalesce(project, '?')) END AS k,"
+      " sum(d), sum(CASE WHEN rb THEN d ELSE 0 END), sum(CASE WHEN ll THEN d ELSE 0 END), sum(CASE WHEN lg THEN d ELSE 0 END),"
+      " sum(CASE WHEN rb OR ll OR lg THEN d ELSE 0 END), count(*), sum(rb), sum(ll), sum(lg), sum(rb OR ll OR lg), sum(np),"
+      " ctx_project_fold(coalesce(max(project), '?')), group_concat(DISTINCT model), coalesce(max(parent), '-')"
+      " FROM f GROUP BY k ORDER BY 6 DESC, 2 DESC, k");
+  sqlite3_bind_text(q, 1, since, -1, SQLITE_STATIC);
+  sqlite3_bind_text(q, 2, until, -1, SQLITE_STATIC);
+  sqlite3_bind_int(q, 3, sessions);
+  waste_sum all = {0};
+  buf body = {0};
+  long shown = 0, rows = 0;
+  while (sqlite3_step(q) == SQLITE_ROW) {
+    double spend = sqlite3_column_double(q, 1), any = sqlite3_column_double(q, 5);
+    all.spend += spend;
+    for (int k = 0; k < 4; k++) {
+      all.dollars[k] += sqlite3_column_double(q, 2 + k);
+      all.count[k] += sqlite3_column_int64(q, 7 + k);
+    }
+    all.responses += sqlite3_column_int64(q, 6);
+    all.unpriced += sqlite3_column_int64(q, 11);
+    if (any <= 0) continue;
+    rows++;
+    if (shown >= WASTE_ROWS) continue;
+    shown++;
+    char share[16] = "-";
+    if (spend > 0) snprintf(share, sizeof share, "%.1f%%", 100 * any / spend);
+    buf_fmt(&body, "%10.2f %7s %10.2f %10.2f %10.2f %10.2f  ", any, share, sqlite3_column_double(q, 2), sqlite3_column_double(q, 3), sqlite3_column_double(q, 4), spend);
+    if (sessions) buf_fmt(&body, "%s  %s  %s  %s\n", sqlite3_column_text(q, 0), sqlite3_column_text(q, 12), sqlite3_column_text(q, 13), sqlite3_column_text(q, 14));
+    else buf_fmt(&body, "%s\n", sqlite3_column_text(q, 0));
+  }
+  sqlite3_finalize(q);
+  char money[40];
+  waste_money(all.spend, money, sizeof money);
+  if (days) printf("Waste in the last %ld day%s, by %s: $%s at API prices, %ld responses", hours / 24, hours == 24 ? "" : "s", sessions ? "session" : "project", money, all.responses);
+  else printf("Waste in the last %ld hour%s, by %s: $%s at API prices, %ld responses", hours, hours == 1 ? "" : "s", sessions ? "session" : "project", money, all.responses);
+  if (all.unpriced) printf(" (%ld with no price line, not in the dollars)", all.unpriced);
+  puts(".");
+  if (all.responses) {
+    static const char *const name[4] = {"rebuild", "long-lived subagent", "large context", "any of the three"};
+    static const char *const what[4] = {"wrote 100K tokens or more to the cache 5 minutes or more after the session's last response",
+                                        "in a subagent that had 200 responses or more by the window's end",
+                                        "with a context over 400K tokens", "counted once however many apply"};
+    for (int k = 0; k < 4; k++) {
+      waste_money(all.dollars[k], money, sizeof money);
+      char dollars[48];
+      snprintf(dollars, sizeof dollars, "$%s", money);
+      printf("  %-20s %11s %6.1f%% %6ld responses  %s\n", name[k], dollars, all.spend > 0 ? 100 * all.dollars[k] / all.spend : 0.0, all.count[k], what[k]);
+    }
+    if (rows) {
+      printf("%10s %7s %10s %10s %10s %10s  %s\n", "waste", "of spend", "rebuild", "long", "large", "spend", sessions ? "session  project  models  parent" : "project");
+      fputs(body.p, stdout);
+      if (rows > shown) printf("%ld more with waste not shown.\n", rows - shown);
+      puts("dollars at API prices, notional on a subscription. of spend: the row's waste, counted once, over all it spent."
+           " The three kinds overlap, so they do not add up to the waste.");
+    }
+  }
+  free(body.p);
+  sqlite3_close(db);
+  return 0;
+}
+
+/* The doctor line: what share of the last 7 days' spend was rebuilds. Working it out reads the
+ * window's responses and their sessions, a tenth of a second on a large archive, which doctor
+ * should not wait for: the hourly scan works it out and keeps it (waste_note), and doctor reads
+ * what it kept. Said when that is under 2 days old, the window had spend, and the switch (ctx
+ * usage waste --off) has not hidden it. Over the bar is checking, not a problem. */
+static void waste_note(sqlite3 *db) {
+  if (!usage_tables(db) || db_int(db, "SELECT" WASTE_OFF)) return;
+  time_t now = now_time();
+  double spend = 0, rebuild = 0;
+  if (!waste_rebuilds(db, now, 7, &spend, &rebuild)) return;
+  char value[96];
+  snprintf(value, sizeof value, "%lld\t%.6f\t%.6f", (long long)now, spend, rebuild);
+  sqlite3_stmt *q = db_prepare(db, "INSERT OR REPLACE INTO ctx_meta(key, value) VALUES ('usage_waste_week', ?1)");
+  sqlite3_bind_text(q, 1, value, -1, SQLITE_STATIC);
+  sqlite3_step(q);
+  sqlite3_finalize(q);
+}
+
+static void doctor_waste(sqlite3 *db, time_t now) {
+  if (!db || db_int(db, "SELECT" WASTE_OFF)) return;
+  sqlite3_stmt *q = NULL;
+  long long at = 0;
+  double spend = 0, rebuild = 0;
+  int have = 0;
+  if (sqlite3_prepare_v2(db, "SELECT value FROM ctx_meta WHERE key = 'usage_waste_week'", -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW)
+    have = sscanf((const char *)sqlite3_column_text(q, 0), "%lld\t%lf\t%lf", &at, &spend, &rebuild) == 3;
+  sqlite3_finalize(q);
+  if (!have || spend <= 0 || now - at > 2 * 86400 || at > now + 86400) return;
+  double share = 100 * rebuild / spend;
+  printf("%-10s%-8srebuilds %ld%% of spend over 7 days (bar %d%%)\n", share > WASTE_BAR_PERCENT ? "checking" : "ok", "waste", lround(share), WASTE_BAR_PERCENT);
 }
 
 /* The handoff point: the context size past which, in this archive's own history, handing a session
@@ -21132,7 +21470,7 @@ static char *handoff_warn(sqlite3 *db, const char *session, const char *transcri
   return dup_text((const unsigned char *)mark);
 }
 
-/* ctx usage [--hours N | --days N] [--by KEY] | collect | handoff [--recompute] */
+/* ctx usage [--hours N | --days N] [--by KEY] | waste [--hours N | --days N] [--by project|session] | collect | handoff [--recompute] */
 static int cmd_usage(int argc, char **argv) {
   if (argc >= 1 && !strcmp(argv[0], "collect") && (argc == 1 || (argc == 3 && !strcmp(argv[1], "--for") && atof(argv[2]) > 0))) {
     sqlite3 *db = ctx_open();
@@ -21140,6 +21478,7 @@ static int cmd_usage(int argc, char **argv) {
     sqlite3_close(db);
     return 0;
   }
+  if (argc >= 1 && !strcmp(argv[0], "waste")) return usage_waste(argc - 1, argv + 1);
   if (argc >= 1 && !strcmp(argv[0], "handoff") && (argc == 1 || (argc == 2 && !strcmp(argv[1], "--recompute")))) return usage_handoff(argc == 2);
   if (argc == 1 && !strcmp(argv[0], "handoff-daily")) { /* the hourly hook's part, once a day, silent */
     sqlite3 *db = ctx_open();
@@ -21181,6 +21520,7 @@ static int usage(void) {
         "       ctx repeats [--inline] [--days N] [--limit N]\n"
         "       ctx status [--json]\n"
         "       ctx usage [--hours N | --days N] [--by session|project|harness|model|account] | collect [--for SECONDS] | handoff [--recompute] | limits-in\n"
+        "       ctx usage waste [--hours N | --days N] [--by project|session] | --off | --on\n"
         "       ctx doctor\n"
         "       ctx migrate down VERSION [--yes]\n"
         "       ctx remember TEXT [--project P | --global] [--until DATE] [--from TURN] [--invariant]\n"
