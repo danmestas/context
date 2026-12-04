@@ -983,9 +983,9 @@ Whether ctx usage waste reproduces a hand count of how much spend went to cache 
 | ctx usage waste --days 14 on the archive copy | median 479 ms of 5 runs (424 to 855 ms; the first run, with a cold cache, 855 ms) (the first version of the query took 4.2 s: the rebuild test ran again for each of the five sums that use it, until the window and the rebuild ids were computed once; the previous response is found with a window function over the sessions that wrote that much at all, not per response) |
 | Added to ctx doctor | 0.0 ms (5.7 ms with the line, 5.8 ms without, median of 15) (computed inside doctor, the same figure took 160 ms; it is now worked out by the hourly scan) |
 
-Measured 2026-12-04; check-in 6693e6f30fe5; good until 2027-03-04.
+Measured 2026-12-04; check-in 272774e4686a; good until 2027-03-04.
 
-- build: ctx at check-in 6693e6f30fe5 on the usage-waste branch, run only against a copy of the live archive made with sqlite3 .backup; the live archive was never opened by it
+- build: ctx at check-in 272774e4686a on the usage-waste branch, run only against a copy of the live archive made with sqlite3 .backup; the live archive was never opened by it
 - archive: a fresh copy of the archive taken 4 December after the first run: 113,005 responses in the window (14 days to 3 December 22:00 UTC): 104,704 from Claude Code, 7,987 from pic and 314 from Codex
 - hand figures: the brief's hand-computed numbers for the same window: total about $11,800, rebuild about $3,070 (26%), long-lived about $3,950 (33%), large about $5,150 (44%), union about $7,000. The brief's author has since said the hand rebuild counted every subagent response (non-empty parent) that wrote 100,000 or more tokens to the cache, with no gap condition, and left out main sessions
 - bars: set in the brief before any run: each figure within 3% of the hand figure or every difference explained; under 2 seconds for --days 14 on the archive copy, median of 5; under 50 ms added to ctx doctor
