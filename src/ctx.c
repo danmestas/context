@@ -5087,9 +5087,39 @@ static int tickets_exist(sqlite3 *db) {
   return db_int(db, "SELECT count(*) FROM pragma_table_info('fslrepo_me_ticket') WHERE name = 'assignee'") > 0;
 }
 
-/* Gives the private repository ctx's ticket fields, once. */
+/* Whether the private repository has every column of ctx's ticket schema. The schema is built in
+ * memory and its columns looked up in the repository, so a repository with an older schema, one
+ * that has assignee but lacks a later column, is upgraded too. */
+static int tickets_current(sqlite3 *db) {
+  sqlite3 *mem = NULL;
+  int ok = sqlite3_open(":memory:", &mem) == SQLITE_OK &&
+           sqlite3_exec(mem, "ATTACH ':memory:' AS repository", NULL, NULL, NULL) == SQLITE_OK &&
+           sqlite3_exec(mem, ctx_ticket_schema, NULL, NULL, NULL) == SQLITE_OK;
+  sqlite3_stmt *cols = NULL, *have = NULL;
+  if (ok) ok = sqlite3_prepare_v2(mem,
+                   "SELECT 'ticket', name FROM pragma_table_info('ticket', 'repository')"
+                   " UNION ALL SELECT 'ticketchng', name FROM pragma_table_info('ticketchng', 'repository')",
+                   -1, &cols, NULL) == SQLITE_OK;
+  if (!ok) die("cannot read the ticket schema: %s", sqlite3_errmsg(mem));
+  have = db_prepare(db, "SELECT count(*) FROM pragma_table_info('fslrepo_me_' || ?1) WHERE name = ?2");
+  int n = 0;
+  while (ok && sqlite3_step(cols) == SQLITE_ROW) {
+    n++;
+    sqlite3_reset(have);
+    sqlite3_bind_text(have, 1, (const char *)sqlite3_column_text(cols, 0), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(have, 2, (const char *)sqlite3_column_text(cols, 1), -1, SQLITE_TRANSIENT);
+    ok = sqlite3_step(have) == SQLITE_ROW && sqlite3_column_int(have, 0) > 0;
+  }
+  sqlite3_finalize(have);
+  sqlite3_finalize(cols);
+  sqlite3_close(mem);
+  if (!n) die("the ticket schema has no columns");
+  return ok;
+}
+
+/* Gives the private repository ctx's ticket fields, and any added since it was given them. */
 static void tickets_prepare(sqlite3 *db) {
-  if (tickets_exist(db)) return;
+  if (tickets_current(db)) return;
   sqlite3_stmt *q = db_prepare(db, "SELECT fsl_setting('ticket-table', ?1)");
   sqlite3_bind_text(q, 1, ctx_ticket_schema, -1, SQLITE_STATIC);
   if (sqlite3_step(q) != SQLITE_ROW) die("cannot set the ticket schema: %s", sqlite3_errmsg(db));

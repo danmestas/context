@@ -2470,7 +2470,7 @@ if grep -q '^ticket ' "$T/a5.txt"; then fail "one ticket per rule at a time"; fi
 # Tickets: created, listed by readiness, claimed once, and finished.
 export CTX_DB="$T/tickets.sqlite"
 "$CTX" init >/dev/null
-mkdir -p "$T/proj"; cd "$T/proj"
+ROOT=$PWD; mkdir -p "$T/proj"; cd "$T/proj"
 A=$("$CTX" ticket new "First job" --acceptance "tests pass" --body "details here")
 B=$("$CTX" ticket new "Second job" --type Bug --blocked-by "$A")
 O=$("$CTX" ticket new "Elsewhere" --project other)
@@ -2497,6 +2497,14 @@ EOF
 [ "$("$CTX" ticket ready --all | wc -l | tr -d ' ')" = 1 ] || fail "dropped tickets leave the list"
 if "$CTX" ticket claim nosuch 2>/dev/null; then fail "unknown ticket"; fi
 if "$CTX" ticket new "bad type" --type Nope 2>/dev/null; then fail "ticket type is checked"; fi
+# A private repository with an older ticket schema (assignee but no result) is upgraded before use.
+OLD=$(grep -v '^--' "$ROOT/schema/ticket-table.sql" | grep -v 'result TEXT' | sed 's/source_turn INTEGER,/source_turn INTEGER/' | sed "s/'/''/g")
+"$CTX" sql "SELECT fsl_use('repo:me'), fsl_setting('ticket-table', '$OLD'), fsl_rebuild()" >/dev/null
+[ "$("$CTX" sql "SELECT count(*) FROM pragma_table_info('fslrepo_me_ticket') WHERE name = 'result'")" = 0 ] || fail "old ticket schema set up"
+C=$("$CTX" ticket new "Old schema job")
+"$CTX" ticket claim "$C" --as agent >/dev/null
+"$CTX" ticket done "$C" --result def456 >/dev/null
+"$CTX" ticket show "$C" | grep -q '^result: def456' || fail "an older ticket schema is upgraded"
 cd - >/dev/null
 
 # Projects: a shared repository is created, or imported, and the directory is mapped.
