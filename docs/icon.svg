@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="ctx">
+  <rect x="12" y="12" width="232" height="232" rx="44" fill="#28111E"/>
+  <rect x="24" y="24" width="208" height="208" rx="34" fill="none" stroke="#F6F1E5" stroke-width="4.5"/>
+  <rect x="160" y="12" width="46" height="24" fill="#28111E"/>
+  <polygon points="164,12 183,12 183,68 164,84" fill="#F5AF35"/>
+  <polygon points="183,12 202,12 202,84 183,68" fill="#DF9122"/>
+  <g fill="#F8F4E8">
+    <!-- Chiseled geometric c -->
+    <polygon points="48,108 58,98 92,98 102,108 102,120 84,120 84,113 66,113 66,147 84,147 84,140 102,140 102,152 92,162 58,162 48,152"/>
+    <!-- Chiseled angled-top t -->
+    <polygon points="116,80 134,74 134,98 148,98 148,113 134,113 134,147 148,147 148,162 126,162 116,152 116,113 108,113 108,98 116,98"/>
+    <!-- Stencil-split geometric x -->
+    <polygon points="154,98 174,98 206,162 186,162"/>
+    <polygon points="186,98 206,98 192,124 182,106"/>
+    <polygon points="170,136 180,154 174,162 154,162"/>
+  </g>
+  <rect x="52" y="178" width="152" height="12" rx="1.5" fill="#F0A830"/>
+</svg>
