@@ -1,3 +1,5 @@
+<img src="docs/icon-192.png" alt="ctx" width="72" height="72">
+
 # ctx
 
 ctx keeps the work you do with coding agents. It archives every Claude Code
