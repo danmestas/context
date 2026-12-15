@@ -9,6 +9,7 @@ CLAUDE_CONFIG_DIR="$T/claude"; export CLAUDE_CONFIG_DIR # never the real transcr
 CTX_PI_ROOTS="$T/no-pi"; export CTX_PI_ROOTS # nor the real Pi and pic sessions
 CTX_PIC_DB="$T/no-pic.sqlite"; export CTX_PIC_DB # nor pic's real database
 CTX_PIC_JOURNAL="$T/no-journal.sqlite"; export CTX_PIC_JOURNAL # nor a real workspace journal
+CTX_AGY_DIR="$T/no-agy"; export CTX_AGY_DIR # nor real Antigravity transcripts
 # nor any other agent's global instructions; python3 and node are pinned first, since a
 # version manager's shim may need the real HOME
 mkdir -p "$T/bin" "$T/home"
@@ -6233,6 +6234,133 @@ printf '{"hookEventName":"PostToolUse","conversationId":"agy-s1","cwd":"%s","too
 # ctx hook on Antigravity SessionStart/Stop prints {} and exits 0 without hanging
 printf '{"hookEventName":"Stop","conversationId":"agy-s1","cwd":"%s","transcriptPath":"%s/transcript_full.jsonl"}' "$T/agy/proj" "$T/agy" | "$CTX" hook > "$T/agy/stop.json"
 [ "$(cat "$T/agy/stop.json")" = "{}" ] || fail "agy hook stop should print {}: $(cat "$T/agy/stop.json")"
+
+# Antigravity transcripts: ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl
+# with workspace_uris in conversation_summaries.db for project attribution.
+AH="$T/agyhome"
+AD="$AH/.gemini/antigravity-cli"
+ACID="11111111-2222-3333-4444-555555555555"
+ALOG="$AD/brain/$ACID/.system_generated/logs"
+mkdir -p "$ALOG/chunks/transcript"
+python3 - "$AD/conversation_summaries.db" "$ACID" <<'EOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)")
+c.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (sys.argv[2], '["file:///w/agy%20proj"]'))
+c.commit()
+c.close()
+EOF
+AF="$ALOG/transcript.jsonl"
+cat > "$AF" <<'EOF'
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-10T10:00:00Z","content":"<USER_REQUEST>\ninspect the capybara widget\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n<SKILL>hidden skill boilerplate</SKILL>\n</ADDITIONAL_METADATA>"}
+{"step_index":1,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-10T10:00:01Z","content":"harness startup note"}
+{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-10T10:00:02Z","thinking":"secretthoughtword","tool_calls":[{"name":"read_file","args":{"Path":"/w/capybara.c"}}]}
+{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-10T10:00:03Z","content":"int capybara_init(void);"}
+{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-10T10:00:04Z","content":"capybara widget is wired"}
+{"step_index":5,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","error":"API error (attempt 1): transientretrynoise","created_at":"2026-12-10T10:00:05Z"}
+{"step_index":6,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-12-10T10:00:06Z","content":"# Resuming from a compaction\ncapybara checkpoint summary"}
+EOF
+# Closed WAL summaries DB must leave no -wal/-shm files when read.
+python3 - "$AD/conversation_summaries.db" <<'EOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("PRAGMA journal_mode=WAL")
+c.commit()
+c.close()
+EOF
+# An empty transcript is skipped; an excluded workspace is skipped without being re-scanned.
+mkdir -p "$AD/brain/empty-conv/.system_generated/logs"
+: > "$AD/brain/empty-conv/.system_generated/logs/transcript.jsonl"
+mkdir -p "$AD/brain/secret-conv/.system_generated/logs"
+cat > "$AD/brain/secret-conv/.system_generated/logs/transcript.jsonl" <<'EOF'
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-10T10:00:00Z","content":"<USER_REQUEST>\nsecret project work\n</USER_REQUEST>"}
+EOF
+python3 - "$AD/conversation_summaries.db" <<'EOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("INSERT INTO conversation_summaries VALUES ('secret-conv', '[\"file://localhost/w/agy-secret\"]')")
+c.commit()
+c.close()
+EOF
+# Sibling transcript_full.jsonl and chunks must not be scanned as separate sessions.
+cp "$AF" "$ALOG/transcript_full.jsonl"
+cp "$AF" "$ALOG/chunks/transcript/chunk_0.jsonl"
+export CTX_DB="$T/agy-idx.sqlite"
+"$CTX" init >/dev/null
+"$CTX" sql "INSERT INTO ctx_exclude(dir, slug) VALUES ('logs', 'logs')" >/dev/null
+"$CTX" exclude /w/agy-secret >/dev/null
+ascan() { (unset CTX_AGY_DIR; HOME="$AH" CLAUDE_CONFIG_DIR="$T/agy-noclaude" "$CTX" scan); }
+aq() { "$CTX" sql "$1"; }
+[ "$(ascan)" = "1 transcripts read" ] || fail "scan reads Antigravity transcript under default root: $(ascan)"
+[ ! -e "$AD/conversation_summaries.db-wal" ] && [ ! -e "$AD/conversation_summaries.db-shm" ] \
+  || fail "reading closed WAL conversation_summaries.db must leave no -wal/-shm"
+[ "$(aq "SELECT session || ' | ' || project FROM ctx_capture WHERE path = '$AF'")" = "agy-$ACID | agy proj" ] \
+  || fail "Antigravity session id and project from conversation_summaries.db: $(aq "SELECT session, project FROM ctx_capture")"
+[ "$(aq "SELECT group_concat(heading, ' ') FROM (SELECT heading FROM ctx_chunk WHERE turn GLOB 'agy-$ACID/*' ORDER BY id)")" = "user meta assistant tool assistant meta" ] \
+  || fail "Antigravity step roles: $(aq "SELECT group_concat(heading || ':' || turn, ' ') FROM ctx_chunk")"
+[ "$(aq "SELECT body FROM ctx_chunk WHERE turn = 'agy-$ACID/0'")" = "inspect the capybara widget" ] \
+  || fail "USER_REQUEST unwraps and drops ADDITIONAL_METADATA: $(aq "SELECT body FROM ctx_chunk WHERE turn = 'agy-$ACID/0'")"
+[ "$(aq "SELECT count(*) FROM ctx_chunk WHERE body GLOB '*secretthoughtword*' OR body GLOB '*hidden skill boilerplate*' OR body GLOB '*transientretrynoise*' OR body GLOB '*secret project work*'")" = 0 ] \
+  || fail "thinking, skill boilerplate, API errors, and excluded workspaces are excluded"
+aq "SELECT body FROM ctx_chunk WHERE turn = 'agy-$ACID/6'" | grep -q 'capybara checkpoint summary' \
+  || fail "CHECKPOINT is kept as meta: $(aq "SELECT body FROM ctx_chunk WHERE turn = 'agy-$ACID/6'")"
+aq "SELECT body FROM ctx_chunk WHERE turn = 'agy-$ACID/2'" | grep -qF 'read_file {"Path":"/w/capybara.c"}' \
+  || fail "Antigravity tool_calls keep name and args: $(aq "SELECT body FROM ctx_chunk WHERE turn = 'agy-$ACID/2'")"
+"$CTX" search --all capybara | grep -q 'agy proj session' || fail "ctx search finds Antigravity turn: $("$CTX" search --all capybara)"
+"$CTX" extract "$AF" | grep -q "^--- agy-1111 turn 1 user 2026-12-10T10:00:00Z agy-$ACID/0$" \
+  || fail "ctx extract reads Antigravity transcript: $("$CTX" extract "$AF" | grep '^---')"
+[ "$(ascan)" = "0 transcripts read" ] || fail "rescanning Antigravity transcript adds nothing"
+# Appending archives only completed new lines, and literal </USER_REQUEST> inside user text is preserved.
+abefore=$(aq "SELECT count(*) FROM ctx_chunk")
+printf '%s\n%s' '{"step_index":7,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-10T10:05:00Z","content":"<USER_REQUEST>\nmention </USER_REQUEST> then okapi\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nignore\n</ADDITIONAL_METADATA>"}' \
+  '{"step_index":8,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-10T10:05:01Z","content":"torn okapi' >> "$AF"
+[ "$(ascan)" = "1 transcripts read" ] || fail "appended Antigravity transcript is read again"
+[ "$(aq "SELECT count(*) FROM ctx_chunk")" = "$((abefore + 1))" ] || fail "only completed line archived"
+[ "$(aq "SELECT body FROM ctx_chunk WHERE turn = 'agy-$ACID/7'")" = "mention </USER_REQUEST> then okapi" ] \
+  || fail "literal </USER_REQUEST> inside prompt must not truncate: $(aq "SELECT body FROM ctx_chunk WHERE turn = 'agy-$ACID/7'")"
+printf '"}\n' >> "$AF"
+ascan >/dev/null
+[ "$(aq "SELECT body FROM ctx_chunk WHERE turn = 'agy-$ACID/8'")" = "torn okapi" ] || fail "completed torn line archived"
+[ "$(CTX_AGY_DIR= HOME="$AH" CLAUDE_CONFIG_DIR="$T/agy-noclaude" "$CTX" scan)" = "0 transcripts read" ] || fail "empty CTX_AGY_DIR skips Antigravity"
+[ "$(CTX_AGY_DIR="$AD" HOME="$T/empty-home" CLAUDE_CONFIG_DIR="$T/agy-noclaude" "$CTX" scan)" = "0 transcripts read" ] || fail "CTX_AGY_DIR points at Antigravity dir"
+# ctx exclude --project works on Antigravity-only projects, without recording logs, and --remove restores archiving.
+"$CTX" exclude --project "agy proj" | grep -q '^excluded project agy proj: 1 folder' \
+  || fail "exclude --project works for Antigravity: $("$CTX" exclude --project "agy proj" 2>&1)"
+[ "$(aq "SELECT count(*) FROM ctx_exclude WHERE dir LIKE 'project:agy proj %' AND slug = 'logs'")" = 0 ] \
+  || fail "exclude --project must not record logs slug"
+mkdir -p "$AD/brain/agy-proj-2/.system_generated/logs"
+cat > "$AD/brain/agy-proj-2/.system_generated/logs/transcript.jsonl" <<'EOF'
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-10T10:10:00Z","content":"<USER_REQUEST>\nheld back while excluded\n</USER_REQUEST>"}
+EOF
+python3 - "$AD/conversation_summaries.db" <<'EOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("INSERT INTO conversation_summaries VALUES ('agy-proj-2', '[\"file:///w/agy%20proj\"]')")
+c.commit()
+c.close()
+EOF
+[ "$(ascan)" = "0 transcripts read" ] || fail "excluded Antigravity project is skipped on scan"
+"$CTX" exclude --remove --project "agy proj" | grep -q 'no longer excluded' || fail "exclude --remove --project for Antigravity"
+# ctx scan --agy scans only Antigravity; ctx hook on Antigravity Stop archives new turns at once.
+[ "$(CTX_AGY_DIR="$AD" "$CTX" scan --agy)" = "1 transcripts read" ] || fail "ctx scan --agy reads newly unexcluded Antigravity session"
+[ "$(aq "SELECT body FROM ctx_chunk WHERE turn = 'agy-agy-proj-2/0'")" = "held back while excluded" ] || fail "unexcluded Antigravity session archived"
+mkdir -p "$AD/brain/agy-hook-1/.system_generated/logs"
+cat > "$AD/brain/agy-hook-1/.system_generated/logs/transcript.jsonl" <<'EOF'
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-10T10:15:00Z","content":"<USER_REQUEST>\narchived by agy stop hook\n</USER_REQUEST>"}
+EOF
+python3 - "$AD/conversation_summaries.db" <<'EOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("INSERT INTO conversation_summaries VALUES ('agy-hook-1', '[\"file:///w/agy-hook-proj\"]')")
+c.commit()
+c.close()
+EOF
+AHK=$(printf '{"hookEventName":"Stop","conversationId":"agy-hook-1","cwd":"/w/agy-hook-proj","transcriptPath":"%s/brain/agy-hook-1/.system_generated/logs/transcript_full.jsonl"}' "$AD" \
+  | (unset CTX_AGY_DIR; HOME="$AH" CLAUDE_CONFIG_DIR="$T/agy-noclaude" "$CTX" hook))
+[ "$AHK" = "{}" ] || fail "agy stop hook prints {}: $AHK"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ "$(aq "SELECT count(*) FROM ctx_chunk WHERE turn = 'agy-agy-hook-1/0'")" = 1 ] && break; sleep 0.5; done
+[ "$(aq "SELECT count(*) FROM ctx_chunk WHERE turn = 'agy-agy-hook-1/0'")" = 1 ] || fail "agy stop hook archives new Antigravity turns at once"
+while pgrep -f "$CTX hook" >/dev/null 2>&1 || pgrep -f "$CTX scan" >/dev/null 2>&1; do sleep 0.2; done
 
 # Scratch-clone project folding: mktemp-style folders (valet-v13s4.fhruIVrS, pic-relay-fix.Ab12Cd)
 # fold into their longest known non-scratch parent project, while non-scratch dot names

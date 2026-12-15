@@ -648,11 +648,57 @@ static const char sql_pi_parts[] =
     "SELECT 'text', 'Session name: ' || json_extract(?1,'$.name')"
     " WHERE json_extract(?1,'$.type') = 'session_info' AND json_type(?1,'$.name') = 'text'";
 
+/* Antigravity transcripts (~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl):
+ * one JSON object per step with step_index, source, type, created_at, content and optional tool_calls. */
+static const char sql_agy_meta[] =
+    "SELECT CASE"
+    "  WHEN json_extract(?1,'$.type') = 'USER_INPUT' AND json_extract(?1,'$.source') = 'USER_EXPLICIT' THEN 'user'"
+    "  WHEN json_extract(?1,'$.type') = 'PLANNER_RESPONSE' AND json_extract(?1,'$.source') = 'MODEL' THEN 'assistant'"
+    "  WHEN json_extract(?1,'$.type') = 'GENERIC' AND json_extract(?1,'$.source') = 'MODEL' THEN 'tool'"
+    "  WHEN json_extract(?1,'$.type') IN ('SYSTEM_MESSAGE', 'CHECKPOINT') AND json_extract(?1,'$.source') IN ('SYSTEM', 'SYSTEM_SDK') THEN 'meta'"
+    " END,"
+    " json_extract(?1,'$.created_at'), json_extract(?1,'$.step_index')"
+    " WHERE json_valid(?1)";
+
+/* The parts of an Antigravity step in sql_parts' terms. Thinking is left out; a USER_INPUT
+ * wrapped in <USER_REQUEST>...</USER_REQUEST> drops trailing <ADDITIONAL_METADATA> skill expansions
+ * without truncating a prompt that mentions </USER_REQUEST> in its own text. */
+static const char sql_agy_parts[] =
+    "SELECT 'text',"
+    "  CASE"
+    "    WHEN substr(c, 1, 14) = '<USER_REQUEST>' AND instr(c, '</USER_REQUEST>' || char(10) || '<ADDITIONAL_METADATA>') > 14"
+    "      THEN trim(substr(c, 15, instr(c, '</USER_REQUEST>' || char(10) || '<ADDITIONAL_METADATA>') - 15), char(10, 13, 32, 9))"
+    "    WHEN substr(c, 1, 14) = '<USER_REQUEST>' AND length(rt) >= 29 AND substr(rt, length(rt) - 14) = '</USER_REQUEST>'"
+    "      THEN trim(substr(rt, 15, length(rt) - 29), char(10, 13, 32, 9))"
+    "    ELSE c END"
+    " FROM (SELECT json_extract(?1,'$.content') AS c, rtrim(json_extract(?1,'$.content'), char(10, 13, 32, 9)) AS rt)"
+    " WHERE json_extract(?1,'$.type') = 'USER_INPUT' AND json_type(?1,'$.content') = 'text'"
+    " UNION ALL "
+    "SELECT 'text', json_extract(?1,'$.content')"
+    " WHERE json_extract(?1,'$.type') = 'PLANNER_RESPONSE' AND json_type(?1,'$.content') = 'text'"
+    " UNION ALL "
+    "SELECT kind, part FROM ("
+    "  SELECT e.key AS k, 'tool_use' AS kind,"
+    "    json_extract(e.value,'$.name') || ' ' || coalesce(json_extract(e.value,'$.args'),'')"
+    "    AS part"
+    "  FROM json_each(?1,'$.tool_calls') e"
+    "  WHERE json_extract(?1,'$.type') = 'PLANNER_RESPONSE'"
+    "    AND json_type(?1,'$.tool_calls') = 'array'"
+    "    AND json_type(e.value) = 'object'"
+    "    AND json_type(e.value,'$.name') = 'text'"
+    "  ORDER BY k)"
+    " UNION ALL "
+    "SELECT 'tool_result', json_extract(?1,'$.content')"
+    " WHERE json_extract(?1,'$.type') = 'GENERIC' AND json_type(?1,'$.content') = 'text'"
+    " UNION ALL "
+    "SELECT 'text', json_extract(?1,'$.content')"
+    " WHERE json_extract(?1,'$.type') IN ('SYSTEM_MESSAGE', 'CHECKPOINT') AND json_type(?1,'$.content') = 'text'";
+
 typedef struct {
   sqlite3 *db;
-  sqlite3_stmt *meta, *parts, *cwd, *pi_meta, *pi_parts;
+  sqlite3_stmt *meta, *parts, *cwd, *pi_meta, *pi_parts, *agy_meta, *agy_parts;
   buf body, clean;
-  char pi[160]; /* the session of a Pi file being read, or empty for a Claude Code transcript */
+  char pi[160]; /* the session of a Pi or Antigravity file being read, or empty for Claude Code */
 } extractor;
 
 static void ex_open(extractor *e) {
@@ -663,6 +709,8 @@ static void ex_open(extractor *e) {
   e->cwd = db_prepare(e->db, "SELECT json_extract(?1,'$.cwd') WHERE json_valid(?1)");
   e->pi_meta = db_prepare(e->db, sql_pi_meta);
   e->pi_parts = db_prepare(e->db, sql_pi_parts);
+  e->agy_meta = db_prepare(e->db, sql_agy_meta);
+  e->agy_parts = db_prepare(e->db, sql_agy_parts);
 }
 
 static void ex_close(extractor *e) {
@@ -671,6 +719,8 @@ static void ex_close(extractor *e) {
   sqlite3_finalize(e->cwd);
   sqlite3_finalize(e->pi_meta);
   sqlite3_finalize(e->pi_parts);
+  sqlite3_finalize(e->agy_meta);
+  sqlite3_finalize(e->agy_parts);
   sqlite3_close(e->db);
   free(e->body.p);
   free(e->clean.p);
@@ -752,6 +802,26 @@ static int pi_line(extractor *e, const char *line, size_t len, long long at, tur
   return kept;
 }
 
+/* Parses one line of an Antigravity transcript. Its turn id is the session and step_index. */
+static int agy_line(extractor *e, const char *line, size_t len, long long at, turn_t *t) {
+  int kept = 0;
+  sqlite3_bind_text(e->agy_meta, 1, line, (int)len, SQLITE_STATIC);
+  if (sqlite3_step(e->agy_meta) == SQLITE_ROW && sqlite3_column_text(e->agy_meta, 0)) {
+    int has_tool = 0;
+    ex_body(e, e->agy_parts, line, len, &has_tool, NULL);
+    if (e->body.n && !is_blank(e->body.p, e->body.n)) {
+      char uuid[256];
+      const char *idx = (const char *)sqlite3_column_text(e->agy_meta, 2);
+      if (idx && *idx) snprintf(uuid, sizeof uuid, "%s/%s", e->pi, idx);
+      else snprintf(uuid, sizeof uuid, "%s@%lld", e->pi, at);
+      ex_keep(e, t, (const char *)sqlite3_column_text(e->agy_meta, 0), sqlite3_column_text(e->agy_meta, 1), uuid, NULL);
+      kept = 1;
+    }
+  }
+  sqlite3_reset(e->agy_meta);
+  return kept;
+}
+
 /* Parses one transcript line. Returns 1 and fills t if it holds a turn to keep. */
 static int ex_line(extractor *e, const char *line, size_t len, turn_t *t) {
   int kept = 0;
@@ -806,6 +876,118 @@ static int pi_header(sqlite3 *db, const char *path, char *session, size_t cap, c
   return pi;
 }
 
+static sqlite3 *pic_open(const char *path, int *immutable);
+
+static int agy_hex(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static char *agy_decode_file_uri(const char *uri) {
+  if (!strncmp(uri, "file://localhost/", 17)) uri += 16;
+  else if (!strncmp(uri, "file://", 7)) uri += 7;
+  else if (strstr(uri, "://")) return NULL;
+  size_t n = strlen(uri);
+  char *out = malloc(n + 1);
+  if (!out) die("out of memory");
+  size_t j = 0;
+  for (size_t i = 0; i < n; i++) {
+    int hi, lo;
+    if (uri[i] == '%' && i + 2 < n && (hi = agy_hex(uri[i + 1])) >= 0 && (lo = agy_hex(uri[i + 2])) >= 0 && ((hi << 4) | lo) != 0) {
+      out[j++] = (char)((hi << 4) | lo);
+      i += 2;
+    } else {
+      out[j++] = uri[i];
+    }
+  }
+  out[j] = 0;
+  return out;
+}
+
+/* Looks up a conversation's first workspace path in <agy_dir>/conversation_summaries.db. */
+static char *agy_lookup_cwd(const char *agy_dir, size_t dir_len, const char *conv_id) {
+  char dbpath[4600];
+  int dn = snprintf(dbpath, sizeof dbpath, "%.*s/conversation_summaries.db", (int)dir_len, agy_dir);
+  if (dn < 0 || (size_t)dn >= sizeof dbpath) return NULL;
+  struct stat st;
+  if (stat(dbpath, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
+  int immutable = 0;
+  sqlite3 *sdb = pic_open(dbpath, &immutable);
+  if (!sdb) return NULL;
+  char *out = NULL;
+  sqlite3_stmt *q = NULL;
+  if (sqlite3_prepare_v2(sdb,
+                         "SELECT json_extract(workspace_uris, '$[0]') FROM conversation_summaries"
+                         " WHERE conversation_id = ?1 AND json_valid(workspace_uris)",
+                         -1, &q, NULL) == SQLITE_OK) {
+    sqlite3_bind_text(q, 1, conv_id, -1, SQLITE_STATIC);
+    if (sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q, 0) && *sqlite3_column_text(q, 0))
+      out = agy_decode_file_uri((const char *)sqlite3_column_text(q, 0));
+    sqlite3_finalize(q);
+  }
+  sqlite3_close(sdb);
+  return out;
+}
+
+/* Resolves the workspace directory for an Antigravity transcript path under <agy_dir>/brain/<id>/.system_generated/logs/... */
+static char *agy_path_cwd(const char *path) {
+  const char *logs = strstr(path, "/.system_generated/logs/");
+  if (!logs || logs == path) return NULL;
+  const char *start = logs;
+  while (start > path && start[-1] != '/') start--;
+  if (start - path < 7 || memcmp(start - 7, "/brain/", 7) != 0) return NULL;
+  char conv_id[128] = "";
+  snprintf(conv_id, sizeof conv_id, "%.*s", (int)(logs - start), start);
+  return agy_lookup_cwd(path, (size_t)(start - 7 - path), conv_id);
+}
+
+/* Whether path is an Antigravity transcript. If so, sets session to "agy-<conversation-id>"
+ * (from .../<id>/.system_generated/logs/..., or the file stem otherwise) and *cwd (if asked)
+ * from the sibling conversation_summaries.db, which the caller frees. */
+static int agy_header(sqlite3 *db, const char *path, char *session, size_t cap, char **cwd) {
+  FILE *f = fopen(path, "r");
+  if (!f) return 0;
+  int agy = 0;
+  int ch = fgetc(f);
+  if (ch == '{') {
+    rewind(f);
+    char *line = NULL;
+    size_t lcap = 0;
+    ssize_t len = getline(&line, &lcap, f);
+    if (len > 0) {
+      sqlite3_stmt *q = db_prepare(db,
+                                   "SELECT 1 WHERE json_valid(?1)"
+                                   " AND json_type(?1,'$.step_index') = 'integer'"
+                                   " AND json_type(?1,'$.source') = 'text'"
+                                   " AND json_type(?1,'$.type') = 'text'");
+      sqlite3_bind_text(q, 1, line, (int)len, SQLITE_STATIC);
+      if (sqlite3_step(q) == SQLITE_ROW) agy = 1;
+      sqlite3_finalize(q);
+    }
+    free(line);
+  }
+  fclose(f);
+  if (!agy) return 0;
+
+  const char *logs = strstr(path, "/.system_generated/logs/");
+  char conv_id[128] = "";
+  if (logs && logs > path) {
+    const char *start = logs;
+    while (start > path && start[-1] != '/') start--;
+    snprintf(conv_id, sizeof conv_id, "%.*s", (int)(logs - start), start);
+    snprintf(session, cap, "agy-%.100s", conv_id);
+    if (cwd) *cwd = agy_path_cwd(path);
+  } else {
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    snprintf(conv_id, sizeof conv_id, "%.*s", (int)strcspn(base, "."), base);
+    snprintf(session, cap, "agy-%.100s", conv_id);
+  }
+  return 1;
+}
+
 /* Writes one numbered record per user or assistant turn. */
 static int cmd_extract(const char *path) {
   FILE *f = fopen(path, "r");
@@ -814,7 +996,8 @@ static int cmd_extract(const char *path) {
   ex_open(&e);
   char sid[9];
   int pi = pi_header(e.db, path, e.pi, sizeof e.pi, NULL);
-  session_id(pi ? e.pi : path, sid);
+  int agy = !pi && agy_header(e.db, path, e.pi, sizeof e.pi, NULL);
+  session_id((pi || agy) ? e.pi : path, sid);
   char *line = NULL;
   size_t cap = 0;
   ssize_t len;
@@ -824,7 +1007,10 @@ static int cmd_extract(const char *path) {
     turn_t t = {0};
     long long here = at;
     at += len;
-    if (pi ? pi_line(&e, line, (size_t)len, here, &t) : ex_line(&e, line, (size_t)len, &t)) {
+    int got = pi ? pi_line(&e, line, (size_t)len, here, &t)
+                 : agy ? agy_line(&e, line, (size_t)len, here, &t)
+                       : ex_line(&e, line, (size_t)len, &t);
+    if (got) {
       printf("--- %s turn %ld %s %s %s\n", sid, ++n, t.role, t.ts, t.uuid);
       fwrite(t.body, 1, t.body_n, stdout);
       fputs("\n\n", stdout);
@@ -1341,21 +1527,22 @@ static int cmd_archive(const char *path) {
   base = base ? base + 1 : path;
   char session[128];
   snprintf(session, sizeof session, "%.*s", (int)strcspn(base, "."), base);
-  char *pi_cwd = NULL;
-  int pi = pi_header(db, path, session, sizeof session, &pi_cwd);
+  char *hdr_cwd = NULL;
+  int pi = pi_header(db, path, session, sizeof session, &hdr_cwd);
+  int agy = !pi && agy_header(db, path, session, sizeof session, &hdr_cwd);
   { /* the folder the transcript sits in names its working directory */
     char folder[1024] = "", slug[1024] = "";
     const char *end = base > path ? base - 1 : path, *start = end;
     while (start > path && start[-1] != '/') start--;
     snprintf(folder, sizeof folder, "%.*s", (int)(end - start), start);
-    if (pi_cwd) { /* Pi names its folders otherwise; the slug Claude Code would use is what exclusions hold */
-      snprintf(slug, sizeof slug, "%s", pi_cwd);
+    if (hdr_cwd) { /* Pi and Antigravity name their folders otherwise; the slug Claude Code would use is what exclusions hold */
+      snprintf(slug, sizeof slug, "%s", hdr_cwd);
       for (char *c = slug; *c; c++)
         if (!c_alnum((unsigned char)*c)) *c = '-';
     }
-    if (folder_excluded(db, folder) || (*slug && folder_excluded(db, slug)) || session_forgotten(db, session)) {
+    if ((!agy && folder_excluded(db, folder)) || (*slug && folder_excluded(db, slug)) || session_forgotten(db, session)) {
       puts("0 turns archived");
-      free(pi_cwd);
+      free(hdr_cwd);
       sqlite3_close(db);
       return 0;
     }
@@ -1384,8 +1571,8 @@ static int cmd_archive(const char *path) {
     }
     sqlite3_finalize(q);
   }
-  if (pi && !project && pi_cwd) project = project_for(db, pi_cwd);
-  free(pi_cwd);
+  if ((pi || agy) && !project && hdr_cwd) project = project_for(db, hdr_cwd);
+  free(hdr_cwd);
 
   FILE *f = fopen(path, "r");
   if (!f) die("cannot open %s: %s", path, strerror(errno));
@@ -1393,7 +1580,7 @@ static int cmd_archive(const char *path) {
 
   extractor e;
   ex_open(&e);
-  if (pi) snprintf(e.pi, sizeof e.pi, "%s", session);
+  if (pi || agy) snprintf(e.pi, sizeof e.pi, "%s", session);
   char *line = NULL;
   size_t cap = 0, nturns = 0, capturns = 0;
   ssize_t len = 0;
@@ -1415,7 +1602,10 @@ static int cmd_archive(const char *path) {
         }
       }
       turn_t t = {0};
-      if (pi ? pi_line(&e, line, (size_t)len, at, &t) : ex_line(&e, line, (size_t)len, &t)) {
+      int got = pi ? pi_line(&e, line, (size_t)len, at, &t)
+                   : agy ? agy_line(&e, line, (size_t)len, at, &t)
+                         : ex_line(&e, line, (size_t)len, &t);
+      if (got) {
         if (nturns == capturns) {
           capturns = capturns ? capturns * 2 : 256;
           turns = realloc(turns, capturns * sizeof *turns);
@@ -1439,7 +1629,7 @@ static int cmd_archive(const char *path) {
   free(project);
   ex_close(&e);
   fclose(f);
-  if (!pi) usage_after_archive(db, path); /* the same moment: its responses and its subagents' */
+  if (!pi && !agy) usage_after_archive(db, path); /* the same moment: its responses and its subagents' */
   sqlite3_close(db);
   printf("%ld turns archived\n", stored);
   return 0;
@@ -3989,6 +4179,7 @@ static int cmd_hook(void) {
       dup2(null, 1);
       dup2(null, 2);
     }
+    run_self("scan", "--agy"); /* archive new Antigravity turns at once, as --pic does for pic */
     drain(1);
     telemetry_roll_hourly();
     _exit(0);
@@ -4357,6 +4548,53 @@ static long scan_root(sqlite3 *db, sqlite3_stmt *q, const char *root, int quiet)
   return ran;
 }
 
+/* Archives each Antigravity transcript under <agy_dir>/brain/<id>/.system_generated/logs/transcript.jsonl
+ * that grew since it was last read. A missing root is skipped when quiet. */
+static long scan_agy_root(sqlite3 *db, sqlite3_stmt *q, const char *agy_dir, int quiet) {
+  char brain[4400];
+  int bn = snprintf(brain, sizeof brain, "%s/brain", agy_dir);
+  if (bn < 0 || (size_t)bn >= sizeof brain) return 0;
+  DIR *top = opendir(brain);
+  if (!top) {
+    if (quiet && errno == ENOENT) return 0;
+    die("cannot read %s: %s", brain, strerror(errno));
+  }
+  size_t agy_dir_len = strlen(agy_dir);
+  long ran = 0;
+  struct dirent *p;
+  while ((p = readdir(top))) {
+    if (p->d_name[0] == '.') continue;
+    char path[5000];
+    int pn = snprintf(path, sizeof path, "%s/%s/.system_generated/logs/transcript.jsonl", brain, p->d_name);
+    if (pn < 0 || (size_t)pn >= sizeof path) continue;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size == 0) continue;
+    char session[128];
+    snprintf(session, sizeof session, "agy-%.100s", p->d_name);
+    sqlite3_bind_text(q, 1, session, -1, SQLITE_TRANSIENT);
+    long long off = sqlite3_step(q) == SQLITE_ROW ? sqlite3_column_int64(q, 0) : -1;
+    sqlite3_reset(q);
+    if (session_forgotten(db, session) || off == (long long)st.st_size) continue;
+    if (off < 0) {
+      char *cwd = agy_lookup_cwd(agy_dir, agy_dir_len, p->d_name);
+      int skip = 0;
+      if (cwd) {
+        char slug[1024];
+        snprintf(slug, sizeof slug, "%s", cwd);
+        for (char *c = slug; *c; c++)
+          if (!c_alnum((unsigned char)*c)) *c = '-';
+        skip = folder_excluded(db, slug);
+        free(cwd);
+      }
+      if (skip) continue;
+    }
+    run_self("archive", path);
+    ran++;
+  }
+  closedir(top);
+  return ran;
+}
+
 /* pic keeps its conversations as rows of pic.sqlite, one Pi session line per row, in seq
  * order from the header at seq 0. A line longer than its row is deflated, SQLite Archive
  * style: sz is its inflated length. A row claiming more than this is skipped. */
@@ -4675,6 +4913,15 @@ static int cmd_scan(const char *root_arg) {
       snprintf(root, sizeof root, "%s/.pic/pic.sqlite", home);
       ran += pic_scan(db, root);
     }
+  } else if (root_arg && !strcmp(root_arg, "--agy")) { /* Antigravity transcripts only: what a hook from Antigravity asks for */
+    const char *agydir = getenv("CTX_AGY_DIR"), *home = getenv("HOME");
+    char root[4200];
+    if (agydir) {
+      if (*agydir) ran += scan_agy_root(db, q, agydir, 1);
+    } else if (home && *home) {
+      snprintf(root, sizeof root, "%s/.gemini/antigravity-cli", home);
+      ran += scan_agy_root(db, q, root, 1);
+    }
   } else if (root_arg) {
     ran += scan_root(db, q, root_arg, 0);
   } else {
@@ -4702,6 +4949,13 @@ static int cmd_scan(const char *root_arg) {
     } else if (home && *home) {
       snprintf(root, sizeof root, "%s/.pic/pic.sqlite", home);
       ran += pic_scan(db, root);
+    }
+    const char *agydir = getenv("CTX_AGY_DIR");
+    if (agydir) {
+      if (*agydir) ran += scan_agy_root(db, q, agydir, 1);
+    } else if (home && *home) {
+      snprintf(root, sizeof root, "%s/.gemini/antigravity-cli", home);
+      ran += scan_agy_root(db, q, root, 1);
     }
   }
   sqlite3_finalize(q);
@@ -10210,11 +10464,32 @@ static int cmd_exclude(int argc, char **argv) {
       db_exec(db, "DELETE FROM ctx_usage_read; DELETE FROM ctx_review_read"); /* and its spend and reviews with the next collection, which reads every record again */
       printf("project %s is no longer excluded\n", name);
     } else {
+      db_exec(db, "CREATE TEMP TABLE IF NOT EXISTS agy_slugs(slug TEXT PRIMARY KEY) WITHOUT ROWID; DELETE FROM temp.agy_slugs");
+      sqlite3_stmt *aq = db_prepare(db, "SELECT path FROM ctx_capture WHERE project = ?1 AND session LIKE 'agy-%'");
+      sqlite3_stmt *aput = db_prepare(db, "INSERT OR IGNORE INTO temp.agy_slugs VALUES (?1)");
+      sqlite3_bind_text(aq, 1, name, -1, SQLITE_STATIC);
+      while (sqlite3_step(aq) == SQLITE_ROW) {
+        const char *p = (const char *)sqlite3_column_text(aq, 0);
+        char *cwd = p ? agy_path_cwd(p) : NULL;
+        if (cwd) {
+          char slug[1024];
+          snprintf(slug, sizeof slug, "%s", cwd);
+          for (char *c = slug; *c; c++)
+            if (!c_alnum((unsigned char)*c)) *c = '-';
+          sqlite3_bind_text(aput, 1, slug, -1, SQLITE_STATIC);
+          sqlite3_step(aput);
+          sqlite3_reset(aput);
+          free(cwd);
+        }
+      }
+      sqlite3_finalize(aput);
+      sqlite3_finalize(aq);
       q = db_prepare(db, "INSERT OR REPLACE INTO ctx_exclude(dir, slug) SELECT DISTINCT ?1 || f, f FROM (SELECT replace(rtrim(rtrim(path, replace(path, '/', '')), '/'),"
                          " rtrim(rtrim(rtrim(path, replace(path, '/', '')), '/'), replace(rtrim(rtrim(path, replace(path, '/', '')), '/'), '/', '')), '') AS f"
-                         " FROM ctx_capture k WHERE project = ?2 AND NOT EXISTS (SELECT 1 FROM ctx_pic_cursor c" /* pic's rows sit in no folder of their own */
+                         " FROM ctx_capture k WHERE project = ?2 AND k.session NOT LIKE 'agy-%' AND NOT EXISTS (SELECT 1 FROM ctx_pic_cursor c" /* pic's rows and Antigravity logs sit in no project folder of their own */
                          "   WHERE k.session = 'pi-' || c.id AND substr(k.path, -length(c.conversation) - 1) = '#' || c.conversation)"
-                         " UNION SELECT c.slug FROM ctx_pic_cursor c JOIN ctx_capture k ON k.session = 'pi-' || c.id WHERE k.project = ?2)"
+                         " UNION SELECT c.slug FROM ctx_pic_cursor c JOIN ctx_capture k ON k.session = 'pi-' || c.id WHERE k.project = ?2"
+                         " UNION SELECT slug FROM temp.agy_slugs)"
                          " WHERE f <> ''");
       sqlite3_bind_text(q, 1, like, -1, SQLITE_STATIC);
       sqlite3_bind_text(q, 2, name, -1, SQLITE_STATIC);
