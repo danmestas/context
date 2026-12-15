@@ -143,6 +143,28 @@ and pic does not. When pic runs `ctx hook` (after each reply, and when it exits)
 ctx reads pic's new rows at once instead of waiting for the hourly scan, and it
 never reads pic's `transcript_path`, which names the database, not a transcript.
 
+### Antigravity sessions
+
+The same scan archives Antigravity transcripts under
+`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`
+(sibling `transcript_full.jsonl` and `chunks/` files are skipped). Set
+`CTX_AGY_DIR` to point at another Antigravity data folder, or to an empty
+string to skip it; a missing folder is skipped. `ctx archive FILE` and
+`ctx extract FILE` read Antigravity transcripts too, recognized by their first
+line.
+
+Each Antigravity session is stored under `agy-` and its conversation id, with
+its project resolved from `workspace_uris` in the sibling
+`conversation_summaries.db` (read-only, leaving no `-wal` or `-shm` files when
+closed). User prompts (`USER_INPUT`, unwrapped from `<USER_REQUEST>` without
+trailing `<ADDITIONAL_METADATA>`) are `user` turns; model replies and tool calls
+(`PLANNER_RESPONSE`) are `assistant`; tool outputs (`GENERIC`) are `tool`;
+system notices and compaction summaries (`SYSTEM_MESSAGE`, `CHECKPOINT`) are
+`meta`. Thinking and transient API retry errors (`ERROR_MESSAGE`) are left out.
+`ctx exclude` and `ctx exclude --project` keep Antigravity workspaces out, and
+`ctx hook` on Antigravity `SessionStart`/`Stop` runs `ctx scan --agy` in the
+background to archive new turns at once.
+
 In Claude Code the model kept memory by writing notes itself, and the whole
 MEMORY.md index came with every session. pic does neither, so the session-start
 offer, in every harness, carries one line saying how to save a lasting preference,
@@ -2008,6 +2030,7 @@ ctx sql "SELECT project, count(*) FROM ctx_capture GROUP BY 1"
 | `CLAUDE_CONFIG_DIR` | where transcripts are found, instead of `~/.claude` |
 | `CTX_PI_ROOTS` | where Pi and pic sessions are found, colon-separated, instead of `~/.pi/agent/sessions:~/.pic/sessions` |
 | `CTX_PIC_DB` | pic's database of conversations, instead of `~/.pic/pic.sqlite`; empty skips it |
+| `CTX_AGY_DIR` | Antigravity's data folder (`brain/` and `conversation_summaries.db`), instead of `~/.gemini/antigravity-cli`; empty skips it |
 | `CTX_PIC_JOURNAL` | the pic journal `ctx stats` reports on, instead of `.pic/journal.sqlite` in the working directory; empty skips it |
 | `USER` | the name on check-ins, claims and sources |
 | `CTX_SESSION` | the session `ctx wiki save` records a page against |
